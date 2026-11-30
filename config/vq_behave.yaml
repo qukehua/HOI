@@ -6,7 +6,7 @@ seed: 42
 cpu_threads: 4
 window: 120
 stride: 60
-output: runs/token_ar/behave/vq_correct
+output: runs/token_ar/behave/vq_t2m_smooth
 device: cuda:0
 gpus: 1
 batch_size: 512
@@ -16,9 +16,8 @@ modality_steps:
   object: 100000
   contact: 100000
 learning_rate: 0.0002
-# best.pt is the lowest validation joint FID from the frozen motion-text evaluator.
-select_by_geometry: false
-select_by_fid: true
+select_by_geometry: true
+select_by_fid: false
 fid_view: joint
 motion_text_evaluator: runs/token_ar/behave/motion_text_evaluator/last.pt
 validate_every: 1000
@@ -26,11 +25,10 @@ validation_batches: 16
 log_every: 20
 use_swanlab: true
 swanlab_project: HOI
-swanlab_run_name: behave_vq_t2m
+swanlab_run_name: behave_vq_t2m_smooth
 swanlab_mode: online
-# Human objective follows T2M-GPT: one Smooth L1 on the normalized pose
-# (root rotation, body, hands, translation; beta excluded), one velocity
-# term on that vector's frame difference, plus commitment.
+# T2M-GPT / MoMask-aligned human objective:
+# SmoothL1(pose) + 0.5 SmoothL1(velocity) + 0.02 commitment + explicit joints.
 codec:
   canonical_scene: true
   codebook_size: 512
@@ -42,6 +40,7 @@ codec:
   dilation_growth: 3
   ema_decay: 0.99
   ema_reset_threshold: 1.0
-  stride: 2
-  commitment_weight: 0.25
-  velocity_weight: 0.1
+  stride: 4
+  commitment_weight: 0.02
+  velocity_weight: 0.5
+  joint_weight: 0.5

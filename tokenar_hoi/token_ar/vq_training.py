@@ -253,8 +253,9 @@ def _run_independent(config, resume=None):
                     torch.nn.utils.clip_grad_norm_(module.parameters(), 1.)
                     optimizer.step()
                     updates[key] += 1
-                    stats[key + "_loss"] = float(_average(loss))
-                    stats.update({key + "_" + k: float(_average(v)) for k, v in detail.items()})
+                    stats[key + "_loss"] = float(_average(loss.detach()))
+                    stats.update({key + "_" + k: float(_average(v.detach() if torch.is_tensor(v) else v))
+                                  for k, v in detail.items()})
                     if cfg.quantizer == "gradient" and config.get("reset_unused_every", 100):
                         if updates[key] % config.get("reset_unused_every", 100) == 0:
                             unused = module.usage == 0

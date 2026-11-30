@@ -19,10 +19,12 @@ class CodecConfig:
     latent_dim: int = 128
     width: int = 256
     stride: int = 2
-    commitment_weight: float = .25
-    velocity_weight: float = .1
+    # T2M-GPT defaults: commitment ≈ 0.02, velocity α = 0.5.
+    commitment_weight: float = .02
+    velocity_weight: float = .5
     canonical_scene: bool = False
-    joint_weight: float = 1.  # unused by the human objective; kept so older checkpoints load
+    # MoMask-style explicit root-relative joint supervision (meters), added to the human loss.
+    joint_weight: float = .5
     body_weight: float = .1
     network: str = "legacy"
     quantizer: str = "gradient"
@@ -40,8 +42,11 @@ class CodecConfig:
             raise ValueError("Unknown VQ network/quantizer")
         if self.depth < 1 or self.dilation_growth < 1 or not 0 < self.ema_decay < 1:
             raise ValueError("Invalid residual/EMA configuration")
-        if self.ema_reset_threshold < 0 or (self.network == "residual" and self.stride != 2):
-            raise ValueError("Residual tokenizer currently requires stride=2 and a nonnegative reset threshold")
+        if self.ema_reset_threshold < 0:
+            raise ValueError("EMA reset threshold must be nonnegative")
+        # Residual CNN: stride 2 → 2× downsample (legacy); stride 4 → T2M-GPT-style 4×.
+        if self.network == "residual" and self.stride not in (2, 4):
+            raise ValueError("Residual tokenizer requires stride=2 or stride=4")
         if self.canonical_scene and (self.network != "residual" or self.quantizer != "ema"):
             raise ValueError("Canonical scene training uses the residual EMA tokenizer")
         if self.joint_weight < 0 or self.body_weight < 0:
@@ -77,13 +82,18 @@ class MotionVQVAE(nn.Module):
                                      nn.ConvTranspose1d(w, dim, s, stride=s))
         if config.network == "residual":
             rates = [config.dilation_growth ** i for i in range(config.depth)]
-            self.encoder = nn.Sequential(nn.Conv1d(dim, w, 3, padding=1), nn.ReLU(),
-                                         nn.Conv1d(w, w, 4, stride=2, padding=1),
-                                         *(TemporalResidual(w, r) for r in rates), nn.Conv1d(w, d, 1))
-            self.decoder = nn.Sequential(nn.Conv1d(d, w, 1),
-                                         *(TemporalResidual(w, r) for r in reversed(rates)),
-                                         nn.Upsample(scale_factor=2, mode="nearest"),
-                                         nn.Conv1d(w, w, 3, padding=1), nn.ReLU(), nn.Conv1d(w, dim, 3, padding=1))
+            downs = {2: 1, 4: 2}[config.stride]
+            encoder = [nn.Conv1d(dim, w, 3, padding=1), nn.ReLU()]
+            encoder.extend(nn.Conv1d(w, w, 4, stride=2, padding=1) for _ in range(downs))
+            encoder.extend(TemporalResidual(w, r) for r in rates)
+            encoder.append(nn.Conv1d(w, d, 1))
+            self.encoder = nn.Sequential(*encoder)
+            decoder = [nn.Conv1d(d, w, 1), *(TemporalResidual(w, r) for r in reversed(rates))]
+            for _ in range(downs):
+                decoder.extend((nn.Upsample(scale_factor=2, mode="nearest"),
+                                nn.Conv1d(w, w, 3, padding=1), nn.ReLU()))
+            decoder.append(nn.Conv1d(w, dim, 3, padding=1))
+            self.decoder = nn.Sequential(*decoder)
         self.codebook = nn.Embedding(config.codebook_size, d)
         nn.init.normal_(self.codebook.weight, std=.1)
         self.register_buffer("mean", torch.zeros(dim))
@@ -184,10 +194,9 @@ class MotionVQVAE(nn.Module):
         return torch.acos(cosine.clamp(-1 + 1e-6, 1 - 1e-6))
 
     def _human_motion_loss(self, normalized_pred, normalized_target):
-        """One Smooth L1 on the normalized pose vector, and one on its frame difference.
+        """T2M-GPT human objective on parametric channels (beta excluded).
 
-        Beta is a per-sequence constant and is left out. Root rotation, body, hands and
-        translation stay as channels of that single vector.
+        Smooth L1 on the pose vector, plus Smooth L1 on its frame difference.
         """
         start = beta_count(self.config.dataset)
         pred, target = normalized_pred[..., start:], normalized_target[..., start:]
@@ -198,9 +207,21 @@ class MotionVQVAE(nn.Module):
             velocity = reconstruction.new_zeros(reconstruction.shape)
         return reconstruction, velocity
 
+    def _human_joint_loss(self, pred, target, gender, geometry):
+        """MoMask-style explicit root-relative joint loss in meters (differentiable LBS)."""
+        if geometry is None or gender is None:
+            return pred.new_zeros(pred.shape[0])
+        # Subsample frames for memory; endpoints stay when T is large enough.
+        step = 4 if pred.shape[1] >= 8 else 1
+        _, predicted = geometry(pred[:, ::step], gender)
+        _, truth = geometry(target[:, ::step], gender)
+        predicted = predicted - predicted[..., :1, :]
+        truth = truth - truth[..., :1, :]
+        return (predicted - truth).abs().mean((1, 2, 3))
+
     @torch.no_grad()
     def _human_readout(self, pred, target, gender, geometry):
-        """Detached geometry for logs and checkpoint selection. Not part of the loss."""
+        """Detached geometry for logs and checkpoint selection."""
         n = beta_count(self.config.dataset)
         root = self._rotation_angle(pred[..., n:n + 6], target[..., n:n + 6]).mean()
         body = self._rotation_angle(pred[..., n + 6:n + 132].reshape(*pred.shape[:2], 21, 6),
@@ -283,11 +304,14 @@ class MotionVQVAE(nn.Module):
             elif self.config.canonical_scene and self.role == "human":
                 normalized_target = (target - self.mean) / self.std
                 term, speed = self._human_motion_loss(pred, normalized_target)
-                rec.append(term)
-                velocity.append(speed)
                 restored = pred * self.std + self.mean
                 gender_group = None if gender is None else gender[index]
-                extras.append(self._human_readout(restored, target, gender_group, geometry))
+                joint = self._human_joint_loss(restored, target, gender_group, geometry)
+                # Pose-space recon + explicit joint recon (MoMask); velocity weighted outside.
+                rec.append(term + self.config.joint_weight * joint)
+                velocity.append(speed)
+                extras.append(self._human_readout(restored.detach(), target, gender_group, geometry))
+                extras[-1]["joint_loss"] = joint.mean().detach()
             elif self.config.canonical_scene and self.role == "object":
                 restored = pred * self.std + self.mean
                 term, speed, extra = self._scene_errors(restored, target)
@@ -309,6 +333,7 @@ class MotionVQVAE(nn.Module):
             self.usage.add_(counts)
             if self.config.quantizer == "ema":
                 resets = self._update_ema(flat.detach(), flat_ids, counts)
+        # Match T2M-GPT: L_re + α L_vel + commitment (commitment already inside vq).
         loss = reconstruction + vq + self.config.velocity_weight * vel
         detail = {"reconstruction": reconstruction, "vq": vq, "velocity": vel,
                   "perplexity": perplexity, "resets": loss.new_tensor(resets)}

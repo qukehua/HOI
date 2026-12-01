@@ -232,7 +232,7 @@ def _run_independent(config, resume=None):
             loader = DataLoader(train, batch_sampler=batches[skip:], generator=generator)
             for index, batch in enumerate(loader, start=skip):
                 batch = move_batch(batch, device)
-                view, _ = model.canonical_view(batch)
+                view, anchor = model.canonical_view(batch)
                 geometry = model.scene_geometry[0] if getattr(model, "scene_geometry", None) else None
                 stats = {}
                 model.eval()
@@ -245,7 +245,8 @@ def _run_independent(config, resume=None):
                     optimizer.zero_grad(set_to_none=True)
                     loss, detail = module.loss(view[key], view["valid_frames"],
                                                gender=view["gender"] if key == "human" else None,
-                                               geometry=geometry if key == "human" else None)
+                                               geometry=geometry if key == "human" else None,
+                                               anchor=anchor if key == "human" else None)
                     if not torch.isfinite(loss):
                         raise FloatingPointError(f"Nonfinite {key} VQ loss")
                     loss.backward()
@@ -335,6 +336,10 @@ def _run_independent(config, resume=None):
                                        views={name: {key: item[key] for key in
                                                      ("FID", "R_Precision", "Diversity", "Diversity_real")}
                                               for name, item in figure["views"].items()})
+                        for key in ("human_pelvis_position_cm", "human_pelvis_velocity_cm_per_frame",
+                                    "human_joint_velocity_cm_per_frame"):
+                            if key in report:
+                                row[key] = report[key]
                         print(json.dumps(row), flush=True)
                         numeric = {"val/" + k: v for k, v in row.items() if isinstance(v, (int, float))}
                         if figure is not None:

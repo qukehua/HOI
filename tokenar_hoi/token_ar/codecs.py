@@ -1,5 +1,6 @@
 """Three independently quantized temporal VQ-VAEs; no diffusion contact-AE reuse."""
 from dataclasses import asdict, dataclass
+import math
 
 import torch
 from torch import nn
@@ -26,6 +27,9 @@ class CodecConfig:
     # MoMask-style explicit root-relative joint supervision (meters), added to the human loss.
     joint_weight: float = .5
     body_weight: float = .1
+    pelvis_position_weight: float = 0.
+    pelvis_velocity_weight: float = 0.
+    joint_velocity_weight: float = 0.
     network: str = "legacy"
     quantizer: str = "gradient"
     depth: int = 3
@@ -51,6 +55,14 @@ class CodecConfig:
             raise ValueError("Canonical scene training uses the residual EMA tokenizer")
         if self.joint_weight < 0 or self.body_weight < 0:
             raise ValueError("Joint and body loss weights must be nonnegative")
+        if any(not math.isfinite(w) or w < 0 for w in self.trajectory_weights):
+            raise ValueError("Human trajectory loss weights must be finite and nonnegative")
+        if any(self.trajectory_weights) and not self.canonical_scene:
+            raise ValueError("Human trajectory losses require canonical scene training")
+
+    @property
+    def trajectory_weights(self):
+        return (self.pelvis_position_weight, self.pelvis_velocity_weight, self.joint_velocity_weight)
 
 
 class TemporalResidual(nn.Module):
@@ -134,9 +146,9 @@ class MotionVQVAE(nn.Module):
         value = self._decode(self.codebook(indices), length)
         return project_contact_offset(value) if self.contact else value
 
-    def loss(self, values, valid, gender=None, geometry=None):
+    def loss(self, values, valid, gender=None, geometry=None, anchor=None):
         if self.config.network == "residual" or self.config.quantizer == "ema":
-            return self._grouped_loss(values, valid, gender=gender, geometry=geometry)
+            return self._grouped_loss(values, valid, gender=gender, geometry=geometry, anchor=anchor)
         if self.config.canonical_scene:
             raise ValueError("Canonical scene training uses the residual EMA tokenizer")
         latent = [self._latent(x[:n]) for x, n in zip(values, valid_lengths(valid))]
@@ -219,6 +231,21 @@ class MotionVQVAE(nn.Module):
         truth = truth - truth[..., :1, :]
         return (predicted - truth).abs().mean((1, 2, 3))
 
+    def _human_trajectory_losses(self, pred, target, gender, geometry, anchor):
+        """Pelvis error in meters and adjacent-frame joint velocity errors in meters/frame."""
+        predicted = geometry.scene_body_joints(pred, gender, anchor)
+        with torch.no_grad():
+            truth = geometry.scene_body_joints(target, gender, anchor)
+        error = predicted - truth
+        pelvis_position = error[..., 0, :].norm(dim=-1).mean(1)
+        if error.shape[1] == 1:
+            zeros = torch.zeros_like(pelvis_position)
+            return pelvis_position, zeros, zeros
+        velocity_error = error.diff(dim=1).norm(dim=-1)
+        pelvis_velocity = velocity_error[..., 0].mean(1)
+        joint_velocity = velocity_error[..., 1:].mean((1, 2))
+        return pelvis_position, pelvis_velocity, joint_velocity
+
     @torch.no_grad()
     def _human_readout(self, pred, target, gender, geometry):
         """Detached geometry for logs and checkpoint selection."""
@@ -239,7 +266,9 @@ class MotionVQVAE(nn.Module):
     def _scene_errors(self, pred, target):
         """Object reconstruction: rotation angle plus translation, with one velocity term."""
         if pred.shape[1] > 1:
-            speed = (pred[:, 1:, -3:] - pred[:, :-1, -3:] - (target[:, 1:, -3:] - target[:, :-1, -3:])).norm(dim=-1).mean(1)
+            pred_translation_delta = pred[..., :3].diff(dim=1)
+            target_translation_delta = target[..., :3].diff(dim=1)
+            speed = (pred_translation_delta - target_translation_delta).norm(dim=-1).mean(1)
             speed = speed + (self._delta_angle(pred[..., 3:]) - self._delta_angle(target[..., 3:])).abs().mean(1)
         else:
             speed = pred.new_zeros(pred.shape[0])
@@ -248,9 +277,12 @@ class MotionVQVAE(nn.Module):
         extra = {"rot_deg": torch.rad2deg(angle.mean()), "trans_cm": translation.mean() * 100}
         return angle + translation, speed, extra
 
-    def _grouped_loss(self, values, valid, gender=None, geometry=None):
+    def _grouped_loss(self, values, valid, gender=None, geometry=None, anchor=None):
         # Group by exact valid length: convolutions never see padded frames. Full windows
         # share one batched convolution instead of 128 separate forward graphs.
+        supervise_trajectory = self.role == "human" and any(self.config.trajectory_weights)
+        if supervise_trajectory and (gender is None or geometry is None):
+            raise ValueError("Human trajectory supervision needs body geometry and gender")
         lengths = valid_lengths(valid)
         groups = []
         for n in sorted(set(lengths)):
@@ -284,6 +316,7 @@ class MotionVQVAE(nn.Module):
         flat_ids = self._nearest(flat)
         rec, quant, velocity, offset = [], [], [], 0
         extras, contact_counts = [], []
+        trajectory = []
         for target, z, n, index in groups:
             count = z.shape[0] * z.shape[1]
             q = self.codebook(flat_ids[offset:offset + count]).reshape_as(z)
@@ -312,6 +345,9 @@ class MotionVQVAE(nn.Module):
                 velocity.append(speed)
                 extras.append(self._human_readout(restored.detach(), target, gender_group, geometry))
                 extras[-1]["joint_loss"] = joint.mean().detach()
+                if supervise_trajectory:
+                    group_anchor = None if anchor is None else {key: value[index] for key, value in anchor.items()}
+                    trajectory.append(self._human_trajectory_losses(restored, target, gender_group, geometry, group_anchor))
             elif self.config.canonical_scene and self.role == "object":
                 restored = pred * self.std + self.mean
                 term, speed, extra = self._scene_errors(restored, target)
@@ -337,6 +373,12 @@ class MotionVQVAE(nn.Module):
         loss = reconstruction + vq + self.config.velocity_weight * vel
         detail = {"reconstruction": reconstruction, "vq": vq, "velocity": vel,
                   "perplexity": perplexity, "resets": loss.new_tensor(resets)}
+        if trajectory:
+            names = ("pelvis_position_cm", "pelvis_velocity_cm_per_frame", "joint_velocity_cm_per_frame")
+            for name, weight, per_group in zip(names, self.config.trajectory_weights, zip(*trajectory)):
+                value = torch.cat(per_group).mean()
+                loss = loss + weight * value
+                detail[name] = value.detach() * 100
         if extras:
             for key in extras[0]:
                 detail[key] = torch.stack([item[key] for item in extras]).mean().detach()
@@ -441,12 +483,13 @@ class CodecBundle(nn.Module):
         return self.encode_view(view)
 
     def loss(self, batch, geometry=None):
-        view, _ = self.canonical_view(batch)
+        view, anchor = self.canonical_view(batch)
         total, stats = 0, {}
         for key in MODALITIES:
             gender = view["gender"] if key == "human" and "gender" in view else None
             value, detail = self.models[key].loss(view[key], view["valid_frames"], gender=gender,
-                                                   geometry=geometry if key == "human" else None)
+                                                   geometry=geometry if key == "human" else None,
+                                                   anchor=anchor if key == "human" else None)
             total = total + value
             stats.update({key + "_" + k: float(v.detach()) for k, v in detail.items()})
         return total, stats

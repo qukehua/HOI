@@ -80,7 +80,7 @@ python -m tokenar_hoi.token_ar.train_evaluator --config config/evaluator_behave.
 
 Checkpoints land at `runs/token_ar/<dataset>/motion_text_evaluator/last.pt`.
 
-**VQ-VAE.** Each dataset uses a single-GPU residual EMA codebook (`gpus: 1`, `batch_size: 512`, `max_steps: 150000`). Human / object / contact train for 150k / 100k / 100k steps. `best.pt` is the lowest validation joint FID against the frozen evaluator.
+**VQ-VAE.** Each dataset uses three residual EMA tokenizers with temporal stride 2 (`gpus: 1`, `batch_size: 512`, `max_steps: 150000`). Human / object / contact train for 150k / 100k / 100k steps. The human loss also matches the scene-space pelvis position, its frame-to-frame displacement, and the frame-to-frame displacements of the other 21 body joints. The training and validation logs report these errors in cm or cm/frame. The supplied presets select `best.pt` by the validation geometry score.
 
 ```bash
 conda activate tokenar
@@ -89,9 +89,9 @@ python -m tokenar_hoi.token_ar.train_codecs --config config/vq_omomo.yaml
 python -m tokenar_hoi.token_ar.train_codecs --config config/vq_grab.yaml
 ```
 
-Checkpoints are `runs/token_ar/<dataset>/vq_correct/{last,best}.pt`. The output directory must be empty on a fresh run. Resume with `--resume` and the same `last.pt`.
+Checkpoints are `runs/token_ar/<dataset>/vq_t2m_smooth_stride2/{last,best}.pt`. Start the stride-2 model as a new run because the downsampling and upsampling layers differ from stride 4. Resume a stride-2 run with `--resume` and its `last.pt`.
 
-**Backbone.** In `config/qwen35_4b_behave.yaml` and `config/qwen35_4b_omomo.yaml`, set `manifest` to the corresponding `*_correct_evaluator.jsonl`, `codecs` to `runs/token_ar/<dataset>/vq_correct/best.pt`, and `output` to a new directory (for example `runs/token_ar/<dataset>/qwen35_4b_tasks3`). Training is full-parameter on 4 GPUs.
+**Backbone.** To use the new VQ in a fresh AR run, set `manifest` to the corresponding `*_correct_evaluator.jsonl`, `codecs` to `runs/token_ar/<dataset>/vq_t2m_smooth_stride2/best.pt`, and `output` to a fresh run directory in your backbone config. Training is full-parameter on 4 GPUs.
 
 ```bash
 conda activate tokenar

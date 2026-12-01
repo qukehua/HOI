@@ -97,6 +97,22 @@ class SelectedBody(nn.Module):
     def root_rest(self, beta):
         return self.joint_template[0] + torch.einsum("...k,ck->...c", beta, self.joint_shape_dirs[0])
 
+    def scene_body_joints(self, human, anchor=None):
+        """Decode the 22 body joints in scene coordinates without skinning vertices."""
+        from smplx.lbs import batch_rigid_transform
+
+        beta, pose, translation = split_human(human, self.dataset)
+        rotation = rotation6d_to_matrix(pose[..., :22, :])
+        if anchor is not None:
+            inverse = anchor["rotation"].transpose(-1, -2)
+            translation = translation @ inverse.transpose(-1, -2) + anchor["origin"][:, None]
+            root = inverse[:, None, None] @ rotation[..., :1, :, :]
+            rotation = torch.cat((root, rotation[..., 1:, :, :]), dim=-3)
+        rest = self.joint_template[:22] + torch.einsum("btk,jck->btjc", beta, self.joint_shape_dirs[:22])
+        joints, _ = batch_rigid_transform(rotation.reshape(-1, 22, 3, 3), rest.reshape(-1, 22, 3),
+                                           self.parents[:22], dtype=human.dtype)
+        return joints.reshape(*human.shape[:-1], 22, 3) + translation[..., None, :]
+
 
 class BodyGeometry(nn.Module):
     def __init__(self, dataset, support, models=DEFAULT_MODEL_PATH):
@@ -123,6 +139,20 @@ class BodyGeometry(nn.Module):
         if not ((gender == 0) | (gender == 1)).all():
             raise ValueError("Only source male/female assets are configured")
         return vertices, joints
+
+    def scene_body_joints(self, human, gender, anchor=None):
+        if human.ndim != 3 or gender.shape != human.shape[:1]:
+            raise ValueError("Body decode expects human[B,T,D] and gender[B]")
+        if not ((gender == 0) | (gender == 1)).all():
+            raise ValueError("Only source male/female assets are configured")
+        joints = human.new_zeros((*human.shape[:2], 22, 3))
+        for value, name in ((0, "female"), (1, "male")):
+            index = (gender == value).nonzero().flatten()
+            if len(index):
+                group_anchor = None if anchor is None else {key: value[index] for key, value in anchor.items()}
+                result = self.layers[name].scene_body_joints(human[index], group_anchor)
+                joints = joints.index_copy(0, index, result)
+        return joints
 
 
 @torch.no_grad()

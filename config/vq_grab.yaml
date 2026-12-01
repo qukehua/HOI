@@ -6,7 +6,7 @@ seed: 42
 cpu_threads: 4
 window: 120
 stride: 60
-output: runs/token_ar/grab/vq_t2m_smooth
+output: runs/token_ar/grab/vq_t2m_smooth_stride2
 device: cuda:2
 gpus: 1
 batch_size: 512
@@ -25,7 +25,7 @@ validation_batches: 16
 log_every: 20
 use_swanlab: true
 swanlab_project: HOI
-swanlab_run_name: grab_vq_t2m_smooth
+swanlab_run_name: grab_vq_t2m_smooth_stride2
 swanlab_mode: online
 # T2M-GPT / MoMask-aligned human objective:
 # SmoothL1(pose) + 0.5 SmoothL1(velocity) + 0.02 commitment + explicit joints.
@@ -40,7 +40,10 @@ codec:
   dilation_growth: 3
   ema_decay: 0.99
   ema_reset_threshold: 1.0
-  stride: 4
+  stride: 2
   commitment_weight: 0.02
   velocity_weight: 0.5
   joint_weight: 0.5
+  pelvis_position_weight: 0.5
+  pelvis_velocity_weight: 1.0
+  joint_velocity_weight: 1.0

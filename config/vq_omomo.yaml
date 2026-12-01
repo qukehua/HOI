@@ -12,7 +12,7 @@ gpus: 1
 batch_size: 512
 max_steps: 150000
 modality_steps:
-  human: 150000
+  human: 100000
   object: 100000
   contact: 100000
 learning_rate: 0.0002

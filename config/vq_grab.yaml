@@ -6,8 +6,8 @@ seed: 42
 cpu_threads: 4
 window: 120
 stride: 60
-output: runs/token_ar/grab/vq_t2m_smooth_stride2
-device: cuda:2
+output: runs/token_ar/grab/vae12.1
+device: cuda:0
 gpus: 1
 batch_size: 512
 max_steps: 150000
@@ -25,10 +25,8 @@ validation_batches: 16
 log_every: 20
 use_swanlab: true
 swanlab_project: HOI
-swanlab_run_name: grab_vq_t2m_smooth_stride2
+swanlab_run_name: grab_vae12.1
 swanlab_mode: online
-# T2M-GPT / MoMask-aligned human objective:
-# SmoothL1(pose) + 0.5 SmoothL1(velocity) + 0.02 commitment + explicit joints.
 codec:
   canonical_scene: true
   codebook_size: 512

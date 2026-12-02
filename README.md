@@ -89,9 +89,9 @@ python -m tokenar_hoi.token_ar.train_codecs --config config/vq_omomo.yaml
 python -m tokenar_hoi.token_ar.train_codecs --config config/vq_grab.yaml
 ```
 
-Checkpoints are `runs/token_ar/<dataset>/vq_t2m_smooth_stride2/{last,best}.pt`. Start the stride-2 model as a new run because the downsampling and upsampling layers differ from stride 4. Resume a stride-2 run with `--resume` and its `last.pt`.
+Checkpoints are `runs/token_ar/<dataset>/vae12.1/{last,best}.pt`. Resume with `--resume` and that run's `last.pt`.
 
-**Backbone.** To use the new VQ in a fresh AR run, set `manifest` to the corresponding `*_correct_evaluator.jsonl`, `codecs` to `runs/token_ar/<dataset>/vq_t2m_smooth_stride2/best.pt`, and `output` to a fresh run directory in your backbone config. Training is full-parameter on 4 GPUs.
+**Backbone.** To use the new VQ in a fresh AR run, set `manifest` to the corresponding `*_correct_evaluator.jsonl`, `codecs` to `runs/token_ar/<dataset>/vae12.1/best.pt`, and `output` to a fresh run directory in your backbone config. Training is full-parameter on 4 GPUs.
 
 ```bash
 conda activate tokenar
@@ -108,7 +108,7 @@ The size ablation uses the same tasks, codebooks, and hyperparameters with Qwen3
 ```bash
 conda activate tokenar
 python -m tokenar_hoi.token_ar.evaluate_codecs \
-  --checkpoint runs/token_ar/behave/vq_correct/best.pt \
+  --checkpoint runs/token_ar/behave/vae12.1/best.pt \
   --evaluator runs/token_ar/behave/motion_text_evaluator/last.pt \
   --split val --device cuda:0 \
   --output runs/eval_behave_vq

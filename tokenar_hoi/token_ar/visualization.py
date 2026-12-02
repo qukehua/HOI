@@ -5,7 +5,7 @@ Follows InterAct object convention: mean-center rest meshes, then ``V @ R.T + t`
 Examples:
   # VQ reconstruction (GT | recon)
   python -m tokenar_hoi.token_ar.visualization vq \\
-    --checkpoint runs/token_ar/behave/vq_correct/best.pt \\
+    --checkpoint runs/token_ar/behave/vae12.1/best.pt \\
     --output runs/vis/behave_vq --count 4 --device cuda:0
 
   # Backbone generation (GT | sample)

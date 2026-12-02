@@ -6,8 +6,8 @@ seed: 42
 cpu_threads: 4
 window: 120
 stride: 60
-output: runs/token_ar/omomo/vq_t2m_smooth_stride2
-device: cuda:1
+output: runs/token_ar/omomo/vae12.1
+device: cuda:0
 gpus: 1
 batch_size: 512
 max_steps: 150000
@@ -16,7 +16,6 @@ modality_steps:
   object: 100000
   contact: 100000
 learning_rate: 0.0002
-# Prefer geometry over FID-only: FID R@1 was near chance on the previous run.
 select_by_geometry: true
 select_by_fid: false
 fid_view: joint
@@ -26,10 +25,8 @@ validation_batches: 16
 log_every: 20
 use_swanlab: true
 swanlab_project: HOI
-swanlab_run_name: omomo_vq_t2m_smooth_stride2
+swanlab_run_name: omomo_vae12.1
 swanlab_mode: online
-# T2M-GPT / MoMask-aligned human objective:
-# SmoothL1(pose) + 0.5 SmoothL1(velocity) + 0.02 commitment + explicit joints.
 codec:
   canonical_scene: true
   codebook_size: 512

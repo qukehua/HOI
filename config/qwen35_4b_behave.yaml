@@ -42,4 +42,5 @@ attention_backend: sdpa
 sync_each_batch: true
 use_swanlab: true
 swanlab_project: HOI
+swanlab_run_name: behave_qwen35_4b_tasks3
 swanlab_mode: online

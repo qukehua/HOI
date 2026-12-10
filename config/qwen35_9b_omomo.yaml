@@ -38,3 +38,7 @@ validation_text_condition: true
 log_every: 20
 attention_backend: sdpa
 sync_each_batch: true
+use_swanlab: true
+swanlab_project: HOI
+swanlab_run_name: omomo_qwen35_9b_tasks3
+swanlab_mode: online

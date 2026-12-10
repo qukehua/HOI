@@ -12,7 +12,7 @@ One backbone per dataset covers all three tasks. BEHAVE uses SMPL-H; OMOMO and G
 | OMOMO | SMPL-X | ✔ | ✔ | ✔ |
 | GRAB | SMPL-X | ✔ | ✔ | ✔ |
 
-VQ-VAE and motion–text evaluator training support all three datasets. Qwen backbone configs are provided for BEHAVE and OMOMO; GRAB follows the same recipe once its codebook is ready.
+VQ-VAE, motion–text evaluator, and Qwen backbone configs are provided for BEHAVE, OMOMO, and GRAB.
 
 ## Installation
 
@@ -99,9 +99,9 @@ accelerate launch --config_file config/accelerate_qwen35_4gpu.yaml \
   --module tokenar_hoi.token_ar.train --config config/qwen35_4b_behave.yaml
 ```
 
-Swap the config for OMOMO. Resume with `--resume runs/token_ar/<dataset>/<run>/checkpoint-XXXXXXX` and the same process count. Modes `111` / `101` / `011` are trained jointly; `text_dropout: 0.5` applies only to object-to-human.
+Swap the config for OMOMO (`config/qwen35_4b_omomo.yaml`) or GRAB (`config/qwen35_4b_grab.yaml`). Resume with `--resume runs/token_ar/<dataset>/<run>/checkpoint-XXXXXXX` and the same process count. Modes `111` / `101` / `011` are trained jointly; `text_dropout: 0.5` applies only to object-to-human.
 
-The size ablation uses the same tasks, codebooks, and hyperparameters with Qwen3.5-9B-Base (`config/qwen35_9b_behave.yaml`, `config/qwen35_9b_omomo.yaml`). Qwen3.5 has no 8B release. Launch those configs with the same accelerate file. Both pretrained backbones are read from `data/pretrained/Qwen3.5-4B-Base` and `data/pretrained/Qwen3.5-9B-Base`.
+The size ablation uses the same tasks, codebooks, and hyperparameters with Qwen3.5-9B-Base (`config/qwen35_9b_behave.yaml`, `config/qwen35_9b_omomo.yaml`, `config/qwen35_9b_grab.yaml`). Qwen3.5 has no 8B release. Launch those configs with the same accelerate file. Both pretrained backbones are read from `data/pretrained/Qwen3.5-4B-Base` and `data/pretrained/Qwen3.5-9B-Base`.
 
 ## Evaluation
 

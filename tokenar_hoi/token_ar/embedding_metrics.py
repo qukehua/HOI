@@ -1,12 +1,19 @@
 """Explicit, reproducible native motion/text embedding metrics (sequence-level)."""
 import numpy as np
 
+MOTION_TEXT_PROTOCOL = "native_motion_text_v2"
+
 
 def _features(values):
     values = np.asarray(values, np.float64)
     if values.ndim != 2 or len(values) < 2 or not np.isfinite(values).all():
         raise ValueError("Embedding metrics require at least two finite sequences")
     return values
+
+
+def _unit_embeddings(values):
+    norms = np.linalg.norm(values, axis=-1, keepdims=True)
+    return values / np.maximum(norms, 1e-12)
 
 
 def frechet_distance(real, predicted):
@@ -35,6 +42,7 @@ def embedding_scores(real, predicted, text, *, source_ids, captions, seed=42, ca
     first = rng.choice(n, size=times, replace=False)
     second = rng.choice(n, size=times, replace=False)
     result = {}
+    text_unit = _unit_embeddings(text)
     # Identical pools for GT and reconstruction, fixed size per query (no short-tail groups).
     pools = np.empty((repeats, n, pool), np.int64)
     for repeat in range(repeats):
@@ -43,10 +51,11 @@ def embedding_scores(real, predicted, text, *, source_ids, captions, seed=42, ca
             negatives += negatives >= i
             pools[repeat, i] = np.concatenate(([i], negatives))
     for name, motion in (("ground_truth", real), ("reconstructed", predicted)):
+        motion_unit = _unit_embeddings(motion)
         strict, semantic = [], []
         tie_rng = np.random.default_rng(seed + 1)
         for indices in pools:
-            distance = np.linalg.norm(text[:, None] - motion[indices], axis=-1)
+            distance = np.linalg.norm(text_unit[:, None] - motion_unit[indices], axis=-1)
             # Random tie breaking avoids favoring the positive at slot 0 for identical features.
             tie_order = np.argsort(tie_rng.random(distance.shape), axis=-1)
             rank = np.take_along_axis(tie_order, np.argsort(np.take_along_axis(distance, tie_order, 1),
@@ -58,13 +67,15 @@ def embedding_scores(real, predicted, text, *, source_ids, captions, seed=42, ca
             semantic.append([float(ranked[:, :min(k, pool)].any(1).mean()) for k in (1, 2, 3)])
         result[name] = dict(FID=0. if name == "ground_truth" else frechet_distance(real, predicted),
                             Diversity=float(np.linalg.norm(motion[first] - motion[second], axis=-1).mean()),
-                            Matching_Score=float(np.linalg.norm(text - motion, axis=-1).mean()),
+                            Matching_Score=float(np.linalg.norm(text_unit - motion_unit, axis=-1).mean()),
                             R_Precision={f"top{k}": float(np.mean(strict, axis=0)[k - 1]) for k in (1, 2, 3)},
                             R_Precision_std={f"top{k}": float(np.std(strict, axis=0)[k - 1]) for k in (1, 2, 3)},
                             semantic_R_Precision={f"top{k}": float(np.mean(semantic, axis=0)[k - 1]) for k in (1, 2, 3)})
-    result["protocol"] = dict(sequences=n, effective_candidates=pool, requested_candidates=candidates,
+    result["protocol"] = dict(name=MOTION_TEXT_PROTOCOL, sequences=n,
+                               effective_candidates=pool, requested_candidates=candidates,
                                repeats=repeats, diversity_pairs=times, seed=seed,
-                               embedding="unnormalized Euclidean encoder outputs",
+                               distribution_embeddings="raw encoder outputs for FID and Diversity",
+                               text_alignment_embeddings="L2-normalized encoder outputs for retrieval and Matching Score",
                                ranking="text-to-motion Euclidean; paired index; randomized ties; fixed candidate count per query",
                                random_chance={f"top{k}": min(k, pool) / pool for k in (1, 2, 3)},
                                semantic_positive="same source sequence OR exact normalized caption")

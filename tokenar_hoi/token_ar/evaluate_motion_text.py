@@ -8,7 +8,7 @@ from ..runtime import move_batch, write_json
 from . import MODALITIES
 from .body import digest_file
 from .codecs import canonicalize
-from .embedding_metrics import embedding_scores
+from .embedding_metrics import MOTION_TEXT_PROTOCOL, embedding_scores
 from .evaluation_protocol import fingerprint
 from .motion_text import EvaluatorDataset, VIEWS, load_evaluator
 
@@ -28,6 +28,7 @@ def figure_table(scores, view="joint"):
     table = {name: figure_metrics(scores, name) for name in VIEWS}
     chosen = dict(table[view])
     chosen["views"] = table
+    chosen["protocol"] = scores[view]["protocol"]
     return chosen
 
 
@@ -106,7 +107,7 @@ def evaluate_motion_text(codecs, saved, checkpoint, output, *, evaluator, manife
                    excluded_unlabelled_windows=dataset.excluded_windows,
                    window=window, evaluated_windows=total, evaluated_native_frames=sum(w[2] - w[1] for w in windows),
                    evaluation_windows_sha256=fingerprint(windows), limit_windows=limit,
-                   protocol="native_motion_text_v1", embedding_metrics=scores,
+                   protocol=MOTION_TEXT_PROTOCOL, embedding_metrics=scores,
                    notes=["Frozen evaluator trained independently on native train data, never VQ reconstructions.",
                           "Custom BEHAVE/OMOMO metric space, not numerically comparable to Uni-HOI or HumanML3D.",
                           "Full native-rate windows, not the 1fps geometry evaluation frames.",
@@ -114,7 +115,8 @@ def evaluate_motion_text(codecs, saved, checkpoint, output, *, evaluator, manife
                           "human/object/contact use their own motion encoders; joint uses all three reconstructed streams.",
                           "R-Precision is paired text-to-motion top-k; semantic variant handles repeated captions/sources.",
                           "Check GT retrieval against random chance before trusting reconstruction scores.",
-                          "FID, R-precision, Diversity and Matching use unnormalized Euclidean embeddings.",
+                          "FID and Diversity use raw motion embeddings.",
+                          "R-Precision and Matching Score use L2-normalized text and motion embeddings.",
                           "Diversity is the mean L2 of 300 independent pairs and is compared with GT, not maximized.",
                           "Matching Score is mean paired Euclidean distance (lower is better)."])
     write_json(output / "summary.json", summary)

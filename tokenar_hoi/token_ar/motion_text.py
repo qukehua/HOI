@@ -103,9 +103,7 @@ class MotionEncoder(nn.Module):
         packed = nn.utils.rnn.pack_padded_sequence(hidden, lengths.cpu(), batch_first=True, enforce_sorted=False)
         _, hidden = self.temporal(packed)
         raw = self.output(torch.cat((hidden[-2], hidden[-1]), -1))
-        # Contrastive training uses the unit vector. Reported FID / R-precision /
-        # Diversity / Matching use the raw Euclidean embedding, matching the
-        # unnormalized Guo-style HOI evaluator.
+        # Contrastive training uses unit vectors. FID and Diversity use the raw motion embeddings.
         return F.normalize(raw, dim=-1) if normalized else raw
 
 

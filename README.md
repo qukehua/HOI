@@ -107,6 +107,8 @@ The size ablation uses the same tasks, codebooks, and hyperparameters with Qwen3
 
 With canonical-scene codecs, text-to-HOI generates directly in canonical coordinates, and the evaluator transforms each ground-truth window into canonical coordinates for scoring. Object-to-human uses the ground-truth human's first-frame horizontal position and yaw to canonicalize the observed object trajectory. Training validation scores that task in the same canonical frame. Resuming an older run starts a new composite validation baseline and recomputes the affected best scores.
 
+R-Precision and Matching Score use L2-normalized text and motion embeddings. FID and Diversity use raw motion embeddings. Compare text alignment scores from runs that use the same embedding protocol.
+
 ## Evaluation
 
 ```bash

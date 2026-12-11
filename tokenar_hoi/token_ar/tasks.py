@@ -153,7 +153,8 @@ def human_to_object_row(bundle):
 def text_to_hoi_row(figure):
     return {"FID": figure["FID"], "R_Precision": dict(figure["R_Precision"]),
             "Diversity": figure["Diversity"], "Diversity_real": figure["Diversity_real"],
-            "view": figure["view"], "evaluated_windows": figure.get("evaluated_windows")}
+            "view": figure["view"], "evaluated_windows": figure.get("evaluated_windows"),
+            "embedding_protocol": figure.get("protocol", {}).get("name")}
 
 
 def build_task_summary(aggregated, figure=None):

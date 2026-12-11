@@ -144,9 +144,13 @@ def run(config, resume=None):
     val = MotionDataset(split="val", **kwargs)
     if not len(train) or not len(val):
         raise ValueError("Need nonempty train and validation splits")
-    fid_selection = config.get("selection_metric", "token_ce") == "fid"
+    selection = config.get("selection_metric", "token_ce")
+    if selection not in ("token_ce", "fid", "paper"):
+        raise ValueError("selection_metric must be token_ce, fid or paper")
+    fid_selection = selection == "fid"
+    paper_selection = selection == "paper"
     fid_data, evaluator = None, None
-    if fid_selection:
+    if fid_selection or paper_selection:
         from .motion_text import VIEWS, EvaluatorDataset, load_evaluator
         if config.get("fid_view", "joint") not in VIEWS:
             raise ValueError(f"fid_view must be one of {VIEWS}")
@@ -176,6 +180,8 @@ def run(config, resume=None):
                 "trainable_parameters": sum(p.numel() for p in model.parameters() if p.requires_grad),
                 "selection_metric": ("lowest_validation_fid_rprecision_diversity"
                                     if fid_selection else
+                                    "mean_over_tasks_of_primary_paper_metric_relative_to_first_validation"
+                                    if paper_selection else
                                     "mean_of_three_task_teacher_forced_token_cross_entropies"),
                 "num_processes": accelerator.num_processes}
     if old:
@@ -192,12 +198,17 @@ def run(config, resume=None):
     loader = DataLoader(train, batch_size=config.get("batch_size", 1), shuffle=True,
                         num_workers=0, generator=generator)
     model, optimizer, loader = accelerator.prepare(model, optimizer, loader)
+    baseline, task_best, validator = {}, {}, None
     if old:
         accelerator.load_state(str(resume))
         step, epoch, skip, best = old["step"], old["epoch"], old["next_batch"], old["best_val"]
+        baseline, task_best = dict(old.get("val_baseline") or {}), dict(old.get("task_best") or {})
     else:
         step, epoch, skip, best = 0, 0, 0, float("inf")
         set_seed(config.get("seed", 42), device_specific=True)
+    if paper_selection:
+        from .validation_metrics import PaperValidator
+        validator = PaperValidator(config, fid_data, evaluator, support_hash, accelerator.device)
     swan = None
     if accelerator.is_main_process:
         output.mkdir(parents=True, exist_ok=True)
@@ -238,8 +249,22 @@ def run(config, resume=None):
                     accelerator.print(json.dumps({"step": step, "token_ce": token_ce}), flush=True)
                     log_swanlab(swan, {"train/token_ce": token_ce}, step)
                 if step % config.get("validate_every", 1000) == 0 or step == config["max_steps"]:
+                    task_improved = {}
                     if fid_selection:
                         score, details = validate_figure(model, codecs, builder, fid_data, evaluator, config, accelerator)
+                    elif paper_selection:
+                        from .validation_metrics import flatten
+                        tasks, primary = validator(model, codecs, builder, config.get("seed", 42))
+                        for name, value in primary.items():
+                            baseline.setdefault(name, value)
+                        score = sum(primary[n] / max(baseline[n], 1e-12) for n in primary) / len(primary)
+                        for name, value in primary.items():
+                            task_improved[name] = value < task_best.get(name, float("inf"))
+                            task_best[name] = min(value, task_best.get(name, float("inf")))
+                        # Teacher-forced CE is logged for reference only; it does not pick checkpoints.
+                        token_ce, ce_details = validate(model, codecs, builder, val, config, accelerator, modes)
+                        details = {"tasks": tasks, "primary": primary, "baseline": dict(baseline),
+                                   "token_ce": token_ce, "token_ce_conditions": ce_details}
                     else:
                         score, details = validate(model, codecs, builder, val, config, accelerator, modes)
                     improved = score < best
@@ -255,12 +280,18 @@ def run(config, resume=None):
                         shutil.copyfile(config["codecs"], destination / "codecs.pt")
                         write_json(destination / "metadata.json", {**metadata, "step": step, "epoch": epoch,
                                                                    "next_batch": index + 1, "best_val": best,
+                                                                   "val_baseline": baseline, "task_best": task_best,
                                                                    "validation": details})
                         (destination / "COMPLETE").write_text(ARCHITECTURE, encoding="utf-8")
                         write_json(output / "last.json", {"checkpoint": destination.name, "step": step})
                         if improved:
                             write_json(output / "best.json", {"checkpoint": destination.name, "step": step,
                                                               "score": score})
+                        for name, flag in task_improved.items():
+                            if flag:
+                                write_json(output / f"best_{name}.json",
+                                           {"checkpoint": destination.name, "step": step,
+                                            "score": details["primary"][name]})
                     accelerator.wait_for_everyone()
                     if fid_selection:
                         accelerator.print(json.dumps({"step": step, "FID": details["FID"],
@@ -277,6 +308,14 @@ def run(config, resume=None):
                                            "val/Diversity": details["Diversity"],
                                            "val/Diversity_real": details["Diversity_real"],
                                            "val/best": best}, step)
+                    elif paper_selection:
+                        accelerator.print(json.dumps({"step": step, "score": score, "primary": details["primary"],
+                                                      "val_token_ce": details["token_ce"],
+                                                      "tasks": details["tasks"]}), flush=True)
+                        log_swanlab(swan, {"val/score": score, "val/best": best,
+                                           "val/token_ce": details["token_ce"],
+                                           **{f"val/primary/{n}": v for n, v in details["primary"].items()},
+                                           **flatten(details["tasks"])}, step)
                     else:
                         accelerator.print(json.dumps({"step": step, "val_token_ce": score, "conditions": details}),
                                           flush=True)

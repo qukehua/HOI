@@ -36,7 +36,10 @@ validate_every: 1000
 validation_batches: 8
 validation_text_condition: true
 log_every: 20
-selection_metric: fid
+# paper: text-to-HOI FID/R-Precision/Diversity, object-to-human HandJPE/MPJPE/contact, human-to-object Ec/Ev2v.
+selection_metric: paper
+validation_windows: 32
+validation_eval_fps: 1.0
 fid_view: joint
 motion_text_evaluator: runs/token_ar/behave/motion_text_evaluator/last.pt
 attention_backend: sdpa

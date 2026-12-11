@@ -101,6 +101,8 @@ accelerate launch --config_file config/accelerate_qwen35_4gpu.yaml \
 
 Swap the config for OMOMO (`config/qwen35_4b_omomo.yaml`) or GRAB (`config/qwen35_4b_grab.yaml`). Resume with `--resume runs/token_ar/<dataset>/<run>/checkpoint-XXXXXXX` and the same process count. Modes `111` / `101` / `011` are trained jointly; `text_dropout: 0.5` applies only to object-to-human.
 
+Backbone validation uses `selection_metric: paper` (needs the dataset's `motion_text_evaluator`). Every `validate_every` steps it generates `validation_windows` captioned val windows and logs the paper tables: text-to-HOI FID / R-Precision Top-1/2/3 / Diversity, object-to-human (with and without text) HandJPE / MPJPE / C_prec / C_rec / C_acc / c%, and human-to-object Ec / Ev2v, plus teacher-forced `val/token_ce` for reference. `best.json` follows a composite score (mean over tasks of the task's primary metric divided by its first-validation value; primary = FID, mean(HandJPE, MPJPE), mean(Ec, Ev2v)). The best checkpoint per task is also written to `best_text_to_hoi.json`, `best_object_to_human.json`, and `best_human_to_object.json`. Generation makes validation much slower than token CE; lower `validation_windows` or raise `validate_every` if needed. `selection_metric: token_ce` and `fid` still work.
+
 The size ablation uses the same tasks, codebooks, and hyperparameters with Qwen3.5-9B-Base (`config/qwen35_9b_behave.yaml`, `config/qwen35_9b_omomo.yaml`, `config/qwen35_9b_grab.yaml`). Qwen3.5 has no 8B release. Launch those configs with the same accelerate file. Both pretrained backbones are read from `data/pretrained/Qwen3.5-4B-Base` and `data/pretrained/Qwen3.5-9B-Base`.
 
 ## Evaluation

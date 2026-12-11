@@ -6,7 +6,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from ..data import read_manifest
+from ..data import read_manifest, resolve_exported_path
 from ..mesh_geometry import mesh_features
 from . import REPRESENTATION
 from .body import human_dim, beta_count
@@ -24,6 +24,8 @@ def load_record(path, dataset=None, support_hash=None, *, contact_support=None, 
     else:
         with np.load(path, allow_pickle=False) as archive:
             r = dict(archive)
+    if "object_mesh_path" in r:
+        r["object_mesh_path"] = np.asarray(str(resolve_exported_path(str(r["object_mesh_path"]), Path(path).parent)))
     name = str(r.get("dataset"))
     if name not in DATASET_MODELS or (dataset and name != dataset):
         raise ValueError("Dataset isolation violation")
@@ -94,8 +96,8 @@ class ParametricDataset(Dataset):
                             body_models=body_models, fps=row.get("fps"), object_mesh=row.get("object_mesh_path"),
                             object_mesh_scale=row.get("object_mesh_scale", 1.), sequence_id=row.get("sequence_id"))
             if not row.get("object_mesh_path") and r.get("object_mesh_path") is not None:
-                row["object_mesh_path"] = str(np.asarray(r["object_mesh_path"]).item())
-                row.setdefault("object_mesh_scale", float(np.asarray(r.get("object_mesh_scale", 1.)).item()))
+                row["object_mesh_path"] = str(r["object_mesh_path"])
+            row.setdefault("object_mesh_scale", float(r.get("object_mesh_scale", 1.)))
             if not row.get("text") and r.get("text") is not None:
                 text = str(np.asarray(r["text"]).item()).strip()
                 if text:

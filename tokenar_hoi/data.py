@@ -1,6 +1,29 @@
 """Shared manifest reader with sequence split isolation and relative paths."""
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
+
+def resolve_exported_path(value: str, relative_to: Path) -> Path:
+    """Locate assets from the server export inside a relocated data directory."""
+    path = Path(value)
+    exported = PurePosixPath(value)
+    export_root = PurePosixPath("/share/HOI/data")
+    if not exported.is_relative_to(export_root) or path.exists():
+        return path
+    suffix = exported.relative_to(export_root)
+    if ".." not in suffix.parts:
+        directory = relative_to.absolute()
+        for parent in (directory, *directory.parents):
+            if parent.name == "data":
+                candidate = parent / suffix
+                if candidate.exists():
+                    return candidate
+    return path
+
+
+def _manifest_path(value: str, parent: Path) -> str:
+    path = resolve_exported_path(value, parent)
+    return str(path if path.is_absolute() else parent / path)
 
 
 def read_manifest(path: str | Path) -> list[dict]:
@@ -20,19 +43,11 @@ def read_manifest(path: str | Path) -> list[dict]:
         if key in assignments and assignments[key] != entry["split"]:
             raise ValueError(f"sequence split leakage: {key}")
         assignments[key] = entry["split"]
-        resolved = Path(entry["path"])
-        entry["path"] = str(resolved if resolved.is_absolute() else path.parent / resolved)
-        if entry.get("object_mesh_path"):
-            mesh_path = Path(entry["object_mesh_path"])
-            entry["object_mesh_path"] = str(mesh_path if mesh_path.is_absolute() else path.parent / mesh_path)
-        if entry.get("text_features_path"):
-            feature_path = Path(entry["text_features_path"])
-            entry["text_features_path"] = str(feature_path if feature_path.is_absolute()
-                                              else path.parent / feature_path)
+        for field in ("path", "object_mesh_path", "text_features_path"):
+            if entry.get(field):
+                entry[field] = _manifest_path(entry[field], path.parent)
         for variant in entry.get("text_variants", []):
             if variant.get("text_features_path"):
-                feature_path = Path(variant["text_features_path"])
-                variant["text_features_path"] = str(feature_path if feature_path.is_absolute()
-                                                    else path.parent / feature_path)
+                variant["text_features_path"] = _manifest_path(variant["text_features_path"], path.parent)
         records.append(entry)
     return records

@@ -3,7 +3,7 @@ import numpy as np
 import torch
 from scipy.spatial import cKDTree
 from ..geometry import rotation6d_to_matrix
-from .contact_offset import CONTACT_DIM, contact_active
+from .contact_offset import CONTACT_CAP, CONTACT_DIM, contact_active, contact_decode_threshold
 
 
 def rotation_matrices(state):
@@ -137,10 +137,10 @@ def generation_metrics(generated, reference_test, reference_train):
             "feature_frames_train": int(len(reference_train))}
 
 
-def _binary_contact(values, threshold):
+def _binary_contact(values, threshold, *, distance_threshold=CONTACT_CAP):
     array = np.asarray(values)
     if array.shape[-1] == CONTACT_DIM:
-        return np.asarray(contact_active(array))
+        return contact_active(array, threshold=distance_threshold)
     return array >= threshold
 
 
@@ -199,12 +199,18 @@ def reconstruction(states, batch, geometry, mode, vertices, codec=None, threshol
         contact = mesh_contacts(pv, po, vertices)
         details["OBJ_CONTACT"] = contact_scores(contact, gt_contact)
         scores["OBJ_CONTACT_MESHES"] = details["OBJ_CONTACT"]["accuracy_percent"]
+    contact_metadata = {}
     if codec is not None and "contact" in states:
         if mode[2] == "0":
             # As in TriDi: observed contact uses the actual surface target, not VQ reconstruction.
-            predicted_contact = _binary_contact(batch["surface_contact"][0, valid].cpu().numpy(), threshold)
+            values = batch["surface_contact"][0, valid].cpu().numpy()
+            distance_threshold = CONTACT_CAP
         else:
-            predicted_contact = _binary_contact(codec.decode(states["contact"])[0, valid].detach().cpu().numpy(), threshold)
+            values = codec.decode(states["contact"])[0, valid].detach().cpu().numpy()
+            distance_threshold = contact_decode_threshold(geometry.dataset)
+        predicted_contact = _binary_contact(values, threshold, distance_threshold=distance_threshold)
+        if values.shape[-1] == CONTACT_DIM:
+            contact_metadata["contact_distance_threshold"] = distance_threshold
         details["CONTACT_TOKEN"] = contact_scores(predicted_contact, gt_contact)
         prefix = "OBJ" if mode[1] == "1" and mode[0] == "0" else "SBJ"
         scores[prefix + "_CONTACT_TOKEN"] = details["CONTACT_TOKEN"]["accuracy_percent"]
@@ -218,5 +224,5 @@ def reconstruction(states, batch, geometry, mode, vertices, codec=None, threshol
             "units": "metres; contacts percent; rotation degrees",
             "smplx_joint_mapping": ("body22+hand30+vertex_landmarks21; face-only joints excluded"
                                    if geometry.dataset != "behave" else None),
-            "directly_comparable_to_paper_table": False}
+            "directly_comparable_to_paper_table": False, **contact_metadata}
 

@@ -14,6 +14,7 @@ from . import MODALITIES, MODES
 from .body import BodyGeometry, digest_file
 from .checkpoint import load_run
 from .codecs import load_codecs
+from .contact_offset import contact_decode_threshold
 from .data import MotionDataset
 from .evaluate import ProbabilityDecoder
 from .evaluation_protocol import (MODE_DESCRIPTIONS, add_protocol_arguments, aggregate_reports, fingerprint,
@@ -208,6 +209,7 @@ def benchmark(checkpoint, output, *, modes=None, split="val", seed=42, temperatu
                "sampler": "autoregressive_vq", "limit_windows": limit,
                "task_text": "text_to_hoi uses the caption; object_to_human is scored with and without it; human_to_object uses none",
                "support_sha256": geometry.support_hash, "protocol": protocol,
+               "contact_decode_threshold": contact_decode_threshold(config["dataset"]),
                "modes": {m: MODE_DESCRIPTIONS[m] for m in modes}, "evaluated_frames": len(ids),
                "evaluation_frames_sha256": fingerprint(sorted(ids)),
                "reference_values_sha256": reference_digest.hexdigest(), "reference_train_frames_sha256": None,

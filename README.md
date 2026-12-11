@@ -129,6 +129,8 @@ python -m tokenar_hoi.token_ar.benchmark \
 
 `benchmark` reports text-to-HOI, object-to-human, and human-to-object. Replace `behave` with `omomo` or `grab` for the other datasets once the corresponding backbone checkpoint exists. `--output` must be a new directory. Metrics are written to `summary.json`.
 
+Decoded contact distances are binarized with validation-calibrated thresholds of 4.10 cm for BEHAVE, 4.60 cm for GRAB, and 3.75 cm for OMOMO. Sampling exports the applied threshold and binary mask alongside the continuous offsets. Ground-truth contact labels and geometry-based contact metrics use the 5 cm definition.
+
 ## Visualization
 
 ```bash

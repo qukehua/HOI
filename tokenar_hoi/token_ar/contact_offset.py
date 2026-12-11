@@ -12,6 +12,12 @@ CONTACT_CHANNELS = 4
 CONTACT_DIM = CONTACT_VERTICES * CONTACT_CHANNELS
 CONTACT_CAP = 0.05
 FAR_WEIGHT = 0.05
+_CONTACT_DECODE_THRESHOLDS = {"behave": 0.041, "grab": 0.046, "omomo": 0.0375}
+
+
+def contact_decode_threshold(dataset):
+    """Validation-calibrated threshold in metres for decoded contact distances."""
+    return _CONTACT_DECODE_THRESHOLDS[dataset]
 
 
 def _distance(offset):
@@ -21,9 +27,9 @@ def _distance(offset):
     return array.reshape(array.shape[:-1] + (CONTACT_VERTICES, CONTACT_CHANNELS))[..., 3]
 
 
-def contact_active(offset):
-    """True where the stored distance is inside the 5 cm cap."""
-    return _distance(offset) < CONTACT_CAP
+def contact_active(offset, *, threshold=CONTACT_CAP):
+    """True where the stored distance is strictly below the threshold."""
+    return _distance(offset) < threshold
 
 
 def contact_weight(target, far=FAR_WEIGHT):

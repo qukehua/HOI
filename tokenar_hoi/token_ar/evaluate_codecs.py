@@ -16,7 +16,7 @@ from . import MODALITIES
 PROBES = ("100", "010", "001", "111")
 from .body import BodyGeometry, digest_file
 from .codecs import canonicalize, load_codecs
-from .contact_offset import contact_active
+from .contact_offset import contact_active, contact_decode_threshold
 from .data import MotionDataset
 from .evaluation_protocol import aggregate_reports, fingerprint, frame_plan, protocol_options, window_selection
 from .metrics import contact_scores, mesh_contacts, reconstruction
@@ -55,6 +55,7 @@ def evaluate_codecs(checkpoint, output, *, manifest=None, contact_support=None, 
     device = torch.device(device)
     codecs, saved = load_codecs(checkpoint, device=device)
     dataset_name = codecs.config.dataset
+    contact_threshold = contact_decode_threshold(dataset_name)
     config = saved.get("config", {})
     manifest = manifest or config.get("manifest")
     if not manifest:
@@ -131,10 +132,11 @@ def evaluate_codecs(checkpoint, output, *, manifest=None, contact_support=None, 
             HUMAN_TRANSL_L2=float((decoded["human"][valid, -3:] - target["human"][0, valid, -3:]).norm(dim=-1).mean()),
             HUMAN_V2V_690=float((pred_vertices - gt_vertices).norm(dim=-1).mean()))
         native_contact = np.asarray(contact_active(target["surface_contact"][0, valid].detach().cpu().numpy()))
+        decoded_contact = contact_active(decoded["contact"][valid].cpu().numpy(), threshold=contact_threshold)
         geometry_contact = mesh_contacts(gt_vertices[0].cpu().numpy().astype(np.float64),
                                          target["object"][0, valid].cpu().numpy(), vertices)
         contact_report = dict(frames=len(selected), metrics={}, details={
-            "VQ_VS_NATIVE": contact_scores(np.asarray(contact_active(decoded["contact"][valid].detach().cpu().numpy())), native_contact),
+            "VQ_VS_NATIVE": contact_scores(decoded_contact, native_contact),
             "NATIVE_VS_GT_MESH": contact_scores(native_contact, geometry_contact),
             "ALL_NEGATIVE_VS_NATIVE": contact_scores(np.zeros_like(native_contact), native_contact)})
         contact_reports.append(contact_report)
@@ -168,10 +170,11 @@ def evaluate_codecs(checkpoint, output, *, manifest=None, contact_support=None, 
         evaluated_frames=len(frame_ids), evaluation_frames_sha256=fingerprint(sorted(frame_ids)),
         reference_values_sha256=reference_digest.hexdigest(),
         token_usage_scope="all valid native-rate tokens of processed nonoverlapping windows, excluding padding",
+        contact_decode_threshold=contact_threshold,
         token_usage={k: usage_statistics(v) for k, v in counts.items()}, contact_diagnostics=contact_diagnostics,
         metrics={}, reconstruction={}, contact_micro={},
         notes=["Target tokens are supplied by the encoder. This is not conditional generation or a strict bound.",
-               "CONTACT_TOKEN F1 is against GT mesh contact; VQ_VS_NATIVE uses the original binary VQ target.",
+               "Decoded contact uses the dataset threshold. CONTACT_TOKEN F1 uses GT mesh contact and VQ_VS_NATIVE uses the original binary VQ target.",
                "Known contact in modes ending in 0 is copied GT, not evidence of contact VQ quality.",
                "Distances are metres; object rotation is degrees; contact PR/F1 are fractions.",
                "MPJPE is pelvis-relative; HUMAN_TRANSL_L2 is world SMPL translation error.",

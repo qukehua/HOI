@@ -15,7 +15,7 @@ from .body import BodyGeometry, digest_file, standard_parameters
 from .checkpoint import load_run
 from .canonical import restore_scene
 from .codecs import canonicalize, load_codecs
-from .contact_offset import contact_active
+from .contact_offset import CONTACT_CAP, contact_active, contact_decode_threshold
 from .data import MotionDataset, load_record
 from .refinement import check_sampler, load_refiner
 
@@ -119,6 +119,7 @@ def sample(checkpoint, manifest, reference, output, mode, frames=120, start=0, s
     with torch.no_grad():
         vertices, joints = geometry(values["human"][None], batch["gender"])
     contact = values["contact"].cpu().numpy()
+    contact_threshold = contact_decode_threshold(dataset_name) if mode[2] == "1" else CONTACT_CAP
     arrays = {"human_params": values["human"].cpu().numpy(), "object": values["object"].cpu().numpy(),
               "contact_offset": contact,
               "contact_vertices": vertices[0].cpu().numpy(), "joints73": joints[0].cpu().numpy()}
@@ -138,7 +139,8 @@ def sample(checkpoint, manifest, reference, output, mode, frames=120, start=0, s
                   support_sha256=geometry.support_hash, codec_sha256=saved["codec_sha256"],
                   sequence_id=record["sequence_id"], window_start=start, hand_source=record["hand_source"],
                   text_prompt=text, seed=seed, temperature=temperature, top_k=top_k,
-                  contact_decode_threshold=.05, contact_decoded_binary=np.asarray(contact_active(contact)),
+                  contact_decode_threshold=contact_threshold,
+                  contact_decoded_binary=contact_active(contact, threshold=contact_threshold),
                   checkpoint_metadata_sha256=digest_file(Path(checkpoint) / "metadata.json"))
     with np.load(support, allow_pickle=False) as archive:
         arrays["contact_vertex_indices"] = archive["indices"].copy()

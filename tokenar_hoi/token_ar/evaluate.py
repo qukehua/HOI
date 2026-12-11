@@ -84,7 +84,7 @@ def evaluate(prediction, reference, manifest, checkpoint, output, device="cpu", 
     scale = row.get("object_mesh_scale", float(record.get("object_mesh_scale", 1.)))
     vertices, _ = load_mesh_asset(mesh_path)
     report = reconstruction(states, targets, geometry, mode, vertices * scale,
-                            ProbabilityDecoder(), float(values["contact_decode_threshold"]), selected)
+                            ProbabilityDecoder(), frame_indices=selected)
     report.update(architecture=ARCHITECTURE, mode=mode, coordinate_frame=coordinate_frame, eval_fps=eval_fps,
                   text_prompt=str(values["text_prompt"]),
                   frame_indices=selected.tolist(), frame_ids=frame_ids,

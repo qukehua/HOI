@@ -328,7 +328,7 @@ def visualize_vq(checkpoint, output, *, split="val", count=4, seed=0, window=120
 def generate_window(model, codecs, builder, batch, mode, body_models, *, text=None,
                     seed=42, temperature=1.0, top_k=50, refiner=None, saved=None,
                     checkpoint=None, geometry=None):
-    from .sample import complete
+    from .sample import complete, output_frame
     from .refinement import check_sampler, load_refiner
     from ..mesh_geometry import load_mesh_asset
 
@@ -353,9 +353,12 @@ def generate_window(model, codecs, builder, batch, mode, body_models, *, text=No
     n = int(batch["valid_frames"][0].sum())
     gender = "male" if int(batch["gender"][0]) else "female"
     dataset = codecs.config.dataset
-    gt_human = batch["human"][0, :n].detach().cpu()
+    reference = batch
+    if output_frame(codecs, mode) == "human_canonical":
+        reference, _ = codecs.canonical_view(batch)
+    gt_human = reference["human"][0, :n].detach().cpu()
     pred_human = values["human"].detach().cpu()
-    gt_object = batch["object"][0, :n].detach().cpu()
+    gt_object = reference["object"][0, :n].detach().cpu()
     pred_object = values["object"].detach().cpu()
     gt_body, body_faces, _ = decode_full(gt_human, dataset, gender, models=body_models)
     pred_body, _, _ = decode_full(pred_human, dataset, gender, models=body_models)

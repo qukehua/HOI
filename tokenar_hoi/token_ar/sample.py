@@ -20,13 +20,23 @@ from .data import MotionDataset, load_record
 from .refinement import check_sampler, load_refiner
 
 
+def output_frame(codecs, mode):
+    if codecs.config.canonical_scene and mode == "111":
+        return "human_canonical"
+    return "native"
+
+
 @torch.no_grad()
-def complete(model, codecs, builder, batch, mode, text=None, seed=42, temperature=1., top_k=50):
-    if mode not in MODES or len(batch["human"]) != 1:
+def complete(model, codecs, builder, batch, mode, text=None, seed=42, temperature=1., top_k=50, *,
+             canonical_output=False):
+    if mode not in MODES or len(batch["valid_frames"]) != 1:
         raise ValueError("Sampling expects one window and a valid H/O/C mask")
     n = int(batch["valid_frames"][0].sum())
     token_count = (n + codecs.config.stride - 1) // codecs.config.stride
-    view, anchor = codecs.canonical_view(batch)
+    # Text-to-HOI has no observed human motion. The decoder already outputs in its training frame.
+    # For object-to-human, encode the observed object in the GT human's first-frame coordinates.
+    view, anchor = (batch, None) if mode == "111" else codecs.canonical_view(batch)
+    observed = view if canonical_output else batch
     # Do not even run the encoders on unavailable ground-truth modalities.
     known = {k: codecs.models[k].encode(view[k], view["valid_frames"])[0].tolist()
              for k, bit in zip(MODALITIES, mode) if bit == "0"}
@@ -41,9 +51,9 @@ def complete(model, codecs, builder, batch, mode, text=None, seed=42, temperatur
                  else model.generate_codes(*request))
     values = {}
     for k, bit in zip(MODALITIES, mode):
-        values[k] = (codecs.models[k].decode(torch.tensor(generated[k], device=batch[k].device), n)
-                     if bit == "1" else batch[k][0, :n].clone())
-    if anchor is not None and "1" in mode[:2]:
+        values[k] = (codecs.models[k].decode(torch.tensor(generated[k], device=batch["valid_frames"].device), n)
+                     if bit == "1" else observed[k][0, :n].clone())
+    if anchor is not None and not canonical_output:
         human_in = values["human"] if mode[0] == "1" else view["human"][0, :n]
         obj_in = values["object"] if mode[1] == "1" else view["object"][0, :n]
         human_w, obj_w = restore_scene(human_in[None], obj_in[None], anchor, codecs.config.dataset)
@@ -122,6 +132,7 @@ def sample(checkpoint, manifest, reference, output, mode, frames=120, start=0, s
         arrays[key + "_observed"] = batch[key][0, :end - start].cpu().numpy() if bit == "0" else np.zeros(values[key].shape, np.float32)
     arrays.update(standard_parameters(arrays["human_params"], dataset_name))
     arrays.update(architecture=ARCHITECTURE, representation="parametric_v1", dataset=dataset_name, mode=mode,
+                  coordinate_frame=output_frame(codecs, mode),
                   gender=record["gender"], fps=record["fps"], timestamps=record["timestamps"][start:end],
                   body_model_type=record["body_model_type"], body_model_sha256=record["body_model_sha256"],
                   support_sha256=geometry.support_hash, codec_sha256=saved["codec_sha256"],

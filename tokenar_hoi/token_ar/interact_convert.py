@@ -84,23 +84,6 @@ def interact_files(path):
     return None
 
 
-def _read_obj(path):
-    vertices, faces = [], []
-    for line in Path(path).read_text(encoding="utf-8", errors="ignore").splitlines():
-        if line.startswith("v "):
-            vertices.append([float(x) for x in line.split()[1:4]])
-        elif line.startswith("f "):
-            corners = []
-            for token in line.split()[1:]:
-                index = int(token.split("/")[0])
-                corners.append(index - 1 if index > 0 else index)
-            for corner in range(1, len(corners) - 1):
-                faces.append((corners[0], corners[corner], corners[corner + 1]))
-    if len(vertices) < 3 or not faces:
-        raise ValueError(f"Object mesh has no triangles: {path}")
-    return np.asarray(vertices, np.float32), np.asarray(faces, np.int64)
-
-
 def load_object_vertices(path):
     path = Path(path)
     if path.suffix == ".npy":
@@ -108,10 +91,8 @@ def load_object_vertices(path):
         if points.ndim != 2 or points.shape[1] != 3:
             raise ValueError(f"Expected object points [V,3]: {path}")
         return np.asarray(points, np.float32), None
-    if path.suffix == ".obj":
-        return _read_obj(path)
-    vertices, _ = load_mesh_asset(str(path))
-    return np.asarray(vertices, np.float32), None
+    vertices, faces = load_mesh_asset(str(path))
+    return vertices, faces if path.suffix.lower() == ".obj" else None
 
 
 def resolve_object_mesh(sequence_dir, name, explicit=None):

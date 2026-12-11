@@ -105,6 +105,8 @@ Backbone validation uses `selection_metric: paper` (needs the dataset's `motion_
 
 The size ablation uses the same tasks, codebooks, and hyperparameters with Qwen3.5-9B-Base (`config/qwen35_9b_behave.yaml`, `config/qwen35_9b_omomo.yaml`, `config/qwen35_9b_grab.yaml`). Qwen3.5 has no 8B release. Launch those configs with the same accelerate file. Both pretrained backbones are read from `data/pretrained/Qwen3.5-4B-Base` and `data/pretrained/Qwen3.5-9B-Base`.
 
+With canonical-scene codecs, text-to-HOI generates directly in canonical coordinates, and the evaluator transforms each ground-truth window into canonical coordinates for scoring. Object-to-human uses the ground-truth human's first-frame horizontal position and yaw to canonicalize the observed object trajectory. Training validation scores that task in the same canonical frame. Resuming an older run starts a new composite validation baseline and recomputes the affected best scores.
+
 ## Evaluation
 
 ```bash

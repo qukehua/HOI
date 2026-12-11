@@ -6,6 +6,8 @@
 
 Every rank walks the same windows in the same order, so FSDP generation collectives stay aligned.
 """
+from pathlib import Path
+
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
@@ -82,15 +84,10 @@ class PaperValidator:
             raise ValueError("Contact support changed during validation setup")
         self.plan = frame_plan(dataset.records, float(config.get("validation_eval_fps", 1.)))
         self.view = config.get("fid_view", "joint")
-        self.meshes = {}
 
     def _vertices(self, entry):
-        path = str(entry["object_mesh_path"])
-        if path not in self.meshes:
-            from pathlib import Path
-            vertices, _ = load_mesh_asset(str(Path(path).resolve()))
-            self.meshes[path] = vertices * entry["object_mesh_scale"]
-        return self.meshes[path]
+        vertices, _ = load_mesh_asset(str(Path(entry["object_mesh_path"]).resolve()))
+        return vertices * entry["object_mesh_scale"]
 
     @torch.no_grad()
     def __call__(self, model, codecs, builder, seed=42):
@@ -109,21 +106,23 @@ class PaperValidator:
             entry = self.dataset.records[record_index]
             vertices = self._vertices(entry)
             n = end - start
-            target = {"human": batch["human"][:, :n], "object": batch["object"][:, :n],
-                      "surface_contact": batch["contact"][:, :n], "gender": batch["gender"],
-                      "valid_frames": torch.ones(1, n, dtype=torch.bool, device=device)}
+            canonical, _ = codecs.canonical_view(batch)
+            valid = batch["valid_frames"][:, :n]
             caption = batch["text"][0]
             for mode in TASK_MODES:
                 for task, condition, prompt in evaluation_settings(mode, caption):
                     values, _ = complete(model, codecs, builder, batch, mode, prompt,
                                          seed + index * 1009 + (0 if condition == "with_text" else 17),
-                                         temperature=0., top_k=0)
+                                         temperature=0., top_k=0, canonical_output=mode == "101")
                     if task == "text_to_hoi":
                         predicted = {k: values[k][None] for k in MODALITIES}
-                        predicted.update(valid_frames=torch.ones(1, n, dtype=torch.bool, device=device),
-                                         fps=batch["fps"])
-                        figure_pairs.append((batch, predicted))
+                        predicted.update(valid_frames=valid, fps=batch["fps"])
+                        figure_pairs.append((canonical, predicted))
                         continue
+                    reference = canonical if mode == "101" else batch
+                    target = {"human": reference["human"][:, :n], "object": reference["object"][:, :n],
+                              "surface_contact": batch["contact"][:, :n], "gender": batch["gender"],
+                              "valid_frames": valid}
                     states = {k: values[k][None] for k in MODALITIES}
                     report = reconstruction(states, target, self.geometry, mode, vertices,
                                             ProbabilityDecoder(), .5, selected)

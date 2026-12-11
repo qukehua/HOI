@@ -10,6 +10,7 @@ from ..mesh_geometry import load_mesh_asset
 from ..runtime import write_json
 from . import ARCHITECTURE, MODALITIES, MODES
 from .body import BodyGeometry, digest_file
+from .canonical import to_canonical
 from .checkpoint import read_metadata
 from .data import load_record
 from .evaluation_protocol import frame_plan, window_selection
@@ -68,16 +69,24 @@ def evaluate(prediction, reference, manifest, checkpoint, output, device="cpu", 
     targets["surface_contact"] = contact_active(targets["contact"]).float()
     targets["valid_frames"] = torch.ones(1, n, dtype=torch.bool, device=device)
     targets["gender"] = torch.tensor([int(str(record["gender"]) == "male")], device=device)
+    coordinate_frame = str(values.get("coordinate_frame", "native"))
+    if coordinate_frame == "human_canonical" and mode == "111":
+        targets["human"], targets["object"], _ = to_canonical(targets["human"], targets["object"], dataset)
+    elif coordinate_frame != "native":
+        raise ValueError(f"Invalid coordinate frame for mode {mode}: {coordinate_frame}")
     split_rows = [r for r in rows if r["split"] == row["split"]]
     plan = frame_plan(split_rows, eval_fps)
     ref_index = split_rows.index(row)
     selected, frame_ids = window_selection(plan[ref_index], start, start + n)
     if not len(selected):
         raise ValueError("No scoring frames in this window; use --eval-fps 0 to score all frames")
-    vertices, _ = load_mesh_asset(row["object_mesh_path"])
-    report = reconstruction(states, targets, geometry, mode, vertices * row["object_mesh_scale"],
+    mesh_path = row.get("object_mesh_path") or str(record["object_mesh_path"])
+    scale = row.get("object_mesh_scale", float(record.get("object_mesh_scale", 1.)))
+    vertices, _ = load_mesh_asset(mesh_path)
+    report = reconstruction(states, targets, geometry, mode, vertices * scale,
                             ProbabilityDecoder(), float(values["contact_decode_threshold"]), selected)
-    report.update(architecture=ARCHITECTURE, mode=mode, eval_fps=eval_fps, text_prompt=str(values["text_prompt"]),
+    report.update(architecture=ARCHITECTURE, mode=mode, coordinate_frame=coordinate_frame, eval_fps=eval_fps,
+                  text_prompt=str(values["text_prompt"]),
                   frame_indices=selected.tolist(), frame_ids=frame_ids,
                   checkpoint=str(checkpoint), sampler="autoregressive_vq")
     if "refiner_sha256" in values:

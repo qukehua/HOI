@@ -102,7 +102,8 @@ def validate_figure(model, codecs, builder, dataset, evaluator, config, accelera
         n = int(batch["valid_frames"].sum())
         predicted = {k: values[k][None] for k in MODALITIES}
         predicted.update(valid_frames=torch.ones(1, n, dtype=torch.bool, device=accelerator.device), fps=batch["fps"])
-        pairs.append((batch, predicted))
+        reference, _ = codecs.canonical_view(batch)
+        pairs.append((reference, predicted))
     figure = figure_table(score_motion_pairs(evaluator, pairs, accelerator.device, seed=config.get("seed", 42)),
                           config.get("fid_view", "joint"))
     return figure["FID"], figure
@@ -184,6 +185,8 @@ def run(config, resume=None):
                                     if paper_selection else
                                     "mean_of_three_task_teacher_forced_token_cross_entropies"),
                 "num_processes": accelerator.num_processes}
+    if codecs.config.canonical_scene and (fid_selection or paper_selection):
+        metadata["validation_coordinate_frame"] = "human_canonical_v1"
     if old:
         for key in ("codec_sha256", "manifest_sha256", "support_sha256", "num_processes"):
             if old[key] != metadata[key]:
@@ -203,6 +206,12 @@ def run(config, resume=None):
         accelerator.load_state(str(resume))
         step, epoch, skip, best = old["step"], old["epoch"], old["next_batch"], old["best_val"]
         baseline, task_best = dict(old.get("val_baseline") or {}), dict(old.get("task_best") or {})
+        if old.get("validation_coordinate_frame") != metadata.get("validation_coordinate_frame"):
+            best = float("inf")
+            baseline.clear()
+            task_best.pop("text_to_hoi", None)
+            task_best.pop("object_to_human", None)
+            accelerator.print("Resetting affected validation best scores for canonical-frame evaluation", flush=True)
     else:
         step, epoch, skip, best = 0, 0, 0, float("inf")
         set_seed(config.get("seed", 42), device_specific=True)

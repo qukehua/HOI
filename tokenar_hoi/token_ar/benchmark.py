@@ -19,12 +19,12 @@ from .evaluate import ProbabilityDecoder
 from .evaluation_protocol import (MODE_DESCRIPTIONS, add_protocol_arguments, aggregate_reports, fingerprint,
                                   frame_plan, protocol_options, window_selection)
 from .metrics import generation_feature_kind, generation_features, generation_metrics, reconstruction
-from .sample import complete
+from .sample import complete, output_frame
 from .refinement import check_sampler, load_refiner
 from .tasks import TASK_MODES, build_task_summary, evaluation_settings, report_key
 
 
-def collect_split_features(dataset, kind, geometry, target_fps, coordinate_frame, device):
+def collect_split_features(dataset, kind, geometry, target_fps, coordinate_frame, device, *, codecs=None):
     """Per-frame TriDi features from ground-truth windows of one split (no sampling)."""
     rows, frame_ids = [], []
     plan = frame_plan(dataset.records, target_fps)
@@ -33,6 +33,8 @@ def collect_split_features(dataset, kind, geometry, target_fps, coordinate_frame
         if not len(selected):
             continue
         batch = move_batch(next(iter(DataLoader(dataset, batch_sampler=[[index]]))), device)
+        if codecs is not None:
+            batch, _ = codecs.canonical_view(batch)
         valid = torch.as_tensor(selected, device=device)
         with torch.no_grad():
             _, joints = geometry(batch["human"][:, valid], batch["gender"])
@@ -48,7 +50,7 @@ def collect_split_features(dataset, kind, geometry, target_fps, coordinate_frame
     return np.concatenate(rows, 0), fingerprint(sorted(frame_ids))
 
 
-def motion_text_table(evaluator, dataset, predictions, device, seed, view):
+def motion_text_table(evaluator, dataset, predictions, device, seed, view, *, codecs):
     """FID, R-precision Top-1/2/3 and Diversity for text-driven generations."""
     from .evaluate_motion_text import figure_table, score_motion_pairs
     generated = {}
@@ -63,7 +65,8 @@ def motion_text_table(evaluator, dataset, predictions, device, seed, view):
         key = (batch["sequence_id"][0], int(batch["window_start"]))
         predicted = generated.get(key)
         if predicted is not None:
-            pairs.append((batch, predicted))
+            reference, _ = codecs.canonical_view(batch)
+            pairs.append((reference, predicted))
     if len(pairs) < 2:
         raise ValueError("FID / R-precision needs at least two captioned generated windows")
     table = figure_table(score_motion_pairs(evaluator, pairs, device, seed=seed), view)
@@ -133,21 +136,23 @@ def benchmark(checkpoint, output, *, modes=None, split="val", seed=42, temperatu
         mesh_path = str(Path(entry["object_mesh_path"]).resolve())
         if mesh_path not in meshes:
             vertices, _ = load_mesh_asset(mesh_path)
-            meshes[mesh_path] = (vertices * entry["object_mesh_scale"], digest_file(mesh_path))
+            meshes[mesh_path] = (vertices, digest_file(mesh_path))
         vertices, mesh_hash = meshes[mesh_path]
+        vertices = vertices * entry["object_mesh_scale"]
         reference_digest.update(fingerprint([mesh_hash, entry["object_mesh_scale"]]).encode())
         n = end - start
-        target = {"human": batch["human"][:, :n], "object": batch["object"][:, :n],
-                  "surface_contact": batch["contact"][:, :n], "gender": batch["gender"],
-                  "valid_frames": torch.ones(1, n, dtype=torch.bool, device=device)}
         valid = torch.as_tensor(selected, device=device)
-        for key in ("human", "object", "surface_contact"):
-            reference_digest.update(target[key][0, valid].cpu().numpy().astype("<f4").tobytes())
+        for key in MODALITIES:
+            reference_digest.update(batch[key][0, valid].cpu().numpy().astype("<f4").tobytes())
         ids.extend(frame_ids)
-        with torch.no_grad():
-            _, gt_joints = geometry(target["human"][:, valid], target["gender"])
-        gt_joints, gt_pose = gt_joints[0].cpu().numpy(), target["object"][0, valid].cpu().numpy()
+        canonical, _ = codecs.canonical_view(batch)
+        gt_joints = {}
         for mode, task, condition, prompt in settings:
+            coordinate_frame = output_frame(codecs, mode)
+            reference = canonical if coordinate_frame == "human_canonical" else batch
+            target = {"human": reference["human"][:, :n], "object": reference["object"][:, :n],
+                      "surface_contact": batch["contact"][:, :n], "gender": batch["gender"],
+                      "valid_frames": batch["valid_frames"][:, :n]}
             values, _ = complete(model, codecs, builder, batch, mode, prompt,
                                  seed + index * 1009 + (0 if condition == "with_text" else 17),
                                  temperature, top_k)
@@ -170,7 +175,7 @@ def benchmark(checkpoint, output, *, modes=None, split="val", seed=42, temperatu
                 predicted.update(valid_frames=torch.ones(1, values["human"].shape[0], dtype=torch.bool),
                                  fps=batch["fps"].detach().to("cpu"))
                 figure_predictions.append(((batch["sequence_id"][0], start), predicted))
-            report.update(mode=mode, condition=condition, task=task, refined=refined,
+            report.update(mode=mode, condition=condition, task=task, refined=refined, coordinate_frame=coordinate_frame,
                           text_condition=bool(str(prompt).strip()), mode_description=MODE_DESCRIPTIONS[mode],
                           sequence_id=entry["sequence_id"], window_start=start, input_frames=n,
                           selected_local_indices=selected.tolist())
@@ -183,12 +188,17 @@ def benchmark(checkpoint, output, *, modes=None, split="val", seed=42, temperatu
                 kind = generation_feature_kind(mode)
                 with torch.no_grad():
                     _, pred_joints = geometry(states["human"][:, valid], target["gender"])
-                bag = bags.setdefault(key, {"kind": kind, "mode": mode, "generated": [], "reference": []})
+                    if coordinate_frame not in gt_joints:
+                        _, joints = geometry(target["human"][:, valid], target["gender"])
+                        gt_joints[coordinate_frame] = joints[0].cpu().numpy()
+                bag = bags.setdefault(key, {"kind": kind, "mode": mode, "coordinate_frame": coordinate_frame,
+                                            "generated": [], "reference": []})
                 bag["generated"].append(generation_features(
                     kind, joints=pred_joints[0].cpu().numpy(), object_pose=states["object"][0, valid].cpu().numpy(),
                     vertices=vertices, coordinate_frame=protocol["generation_frame"]))
                 bag["reference"].append(generation_features(
-                    kind, joints=gt_joints, object_pose=gt_pose, vertices=vertices,
+                    kind, joints=gt_joints[coordinate_frame], object_pose=target["object"][0, valid].cpu().numpy(),
+                    vertices=vertices,
                     coordinate_frame=protocol["generation_frame"]))
         print(f"Evaluated window {index + 1}/{total}", flush=True)
     if not reports:
@@ -223,18 +233,23 @@ def benchmark(checkpoint, output, *, modes=None, split="val", seed=42, temperatu
                                contact_support=config["contact_support"], body_models=body_models)
     for key, bag in bags.items():
         kind = bag["kind"]
-        if kind not in train_cache:
-            train_cache[kind] = collect_split_features(train, kind, geometry, protocol["train_reference_fps"],
-                                                       protocol["generation_frame"], device)
-        reference_train, train_hash = train_cache[kind]
+        coordinate_frame = bag["coordinate_frame"]
+        train_key = kind, coordinate_frame
+        if train_key not in train_cache:
+            train_cache[train_key] = collect_split_features(
+                train, kind, geometry, protocol["train_reference_fps"], protocol["generation_frame"], device,
+                codecs=codecs if coordinate_frame == "human_canonical" else None)
+        reference_train, train_hash = train_cache[train_key]
         summary["reference_train_frames_sha256"] = train_hash
         scores = generation_metrics(np.concatenate(bag["generated"], 0), np.concatenate(bag["reference"], 0),
                                     reference_train)
-        scores.update(feature_kind=kind, mode_description=MODE_DESCRIPTIONS[bag["mode"]])
+        scores.update(feature_kind=kind, mode_description=MODE_DESCRIPTIONS[bag["mode"]],
+                      coordinate_frame=coordinate_frame)
         summary["generation"][key] = scores
     figure = None
     if evaluator_model is not None and figure_predictions:
-        figure = motion_text_table(evaluator_model, text_dataset, figure_predictions, device, seed, figure_view)
+        figure = motion_text_table(evaluator_model, text_dataset, figure_predictions, device, seed, figure_view,
+                                   codecs=codecs)
         summary["motion_text"] = figure
         summary["motion_text_evaluator"] = str(motion_text_evaluator)
     summary["tasks"] = build_task_summary(aggregated, figure)

@@ -71,13 +71,32 @@ def encode_mesh(vertices, faces, scale=1.):
     return bps, contact_vertices.astype(np.float32)
 
 
+def _read_obj(path):
+    vertices, faces = [], []
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if line.startswith("v "):
+            vertices.append([float(x) for x in line.split()[1:4]])
+        elif line.startswith("f "):
+            corners = []
+            for token in line.split()[1:]:
+                index = int(token.split("/")[0])
+                corners.append(index - 1 if index > 0 else len(vertices) + index)
+            for corner in range(1, len(corners) - 1):
+                faces.append((corners[0], corners[corner], corners[corner + 1]))
+    return np.asarray(vertices, np.float32), np.asarray(faces, np.int64)
+
+
 @lru_cache(maxsize=64)
 def load_mesh_asset(path):
-    with np.load(path, allow_pickle=False) as archive:
-        if int(archive["geometry_version"]) != GEOMETRY_VERSION:
-            raise ValueError("unsupported object mesh asset version")
-        vertices = np.asarray(archive["vertices"], np.float32).copy()
-        faces = np.asarray(archive["faces"]).copy()
+    path = Path(path)
+    if path.suffix.lower() == ".obj":
+        vertices, faces = _read_obj(path)
+    else:
+        with np.load(path, allow_pickle=False) as archive:
+            if int(archive["geometry_version"]) != GEOMETRY_VERSION:
+                raise ValueError("unsupported object mesh asset version")
+            vertices = np.asarray(archive["vertices"], np.float32).copy()
+            faces = np.asarray(archive["faces"]).copy()
     validate_mesh(vertices, faces)
     vertices.setflags(write=False)
     faces.setflags(write=False)

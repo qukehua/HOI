@@ -10,6 +10,7 @@ from ..data import read_manifest
 from ..mesh_geometry import load_mesh_asset, mesh_features
 from . import MODALITIES, MODES
 from .body import digest_file, human_dim
+from .canonical import to_canonical
 from .contact_offset import CONTACT_DIM
 from .data import load_record
 from .prepare_refinement import CACHE_KIND
@@ -71,6 +72,9 @@ class RefinementDataset:
             raise ValueError("Invalid cached window bounds")
         target = {key: torch.from_numpy(record[source][start:end].astype(np.float32).copy())
                   for key, source in (("human", "human_params"), ("object", "object"), ("contact", "contact_offset"))}
+        if row["mode"] == "111" and self.metadata.get("text_to_hoi_frame") == "human_canonical":
+            target["human"], target["object"], _ = to_canonical(target["human"], target["object"],
+                                                                 self.metadata["dataset"])
         with np.load(self.root / row["file"], allow_pickle=False) as archive:
             coarse = {k: torch.from_numpy(archive[k].astype(np.float32)) for k in MODALITIES}
         for key, dim, bit in zip(MODALITIES, (human_dim(self.metadata["dataset"]), 9, CONTACT_DIM), row["mode"]):

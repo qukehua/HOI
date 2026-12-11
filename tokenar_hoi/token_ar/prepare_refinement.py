@@ -14,7 +14,7 @@ from .body import BodyGeometry, digest_file
 from .checkpoint import load_run
 from .codecs import load_codecs
 from .data import MotionDataset
-from .sample import complete
+from .sample import complete, output_frame
 
 CACHE_KIND = "token_ar_refinement_cache_v1"
 
@@ -52,6 +52,8 @@ def prepare(checkpoint, output, device="cuda:0", dtype="bfloat16", modes=None,
                     dtype=dtype, seed=seed, modes=list(modes), limit_per_split=limit,
                     normalization={key: {name: getattr(codecs.models[key], name).cpu().tolist()
                                          for name in ("mean", "std")} for key in ("human", "object", "contact")})
+    if "111" in modes and output_frame(codecs, "111") == "human_canonical":
+        metadata["text_to_hoi_frame"] = "human_canonical"
     if resume and json.loads((output / "metadata.json").read_text(encoding="utf-8")) != metadata:
         raise ValueError("Cache settings/source changed; choose a new output directory")
     output.mkdir(parents=True, exist_ok=True)

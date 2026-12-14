@@ -5,6 +5,8 @@ import json
 import numpy as np
 
 VERSION = "tridi_metrics_v2"
+OMOMO_PROTOCOL = "omomo_24j_cm_v1"
+OMOMO_METRICS = ("HandJPE", "MPJPE", "C_prec", "C_rec", "C_acc", "c_percent", "c_percent_real")
 MODE_DESCRIPTIONS = {
     "111": "text_to_hoi H,O,C",
     "101": "object_to_human H,C|O",
@@ -91,9 +93,14 @@ def window_selection(plan, start, end):
 
 
 def aggregate_reports(rows):
-    """Keep window diagnostics; headline PR/F1 use pooled TP/FP/FN, never mean F1."""
+    """OMOMO averages window scores equally. Native diagnostics pool contact counts."""
     if not rows:
         raise ValueError("No selected evaluation frames")
+    if any(row.get("protocol") == OMOMO_PROTOCOL for row in rows):
+        if not all(row.get("protocol") == OMOMO_PROTOCOL for row in rows):
+            raise ValueError("Cannot mix OMOMO and native reports")
+        primary = {k: float(np.mean([r["metrics"][k] for r in rows])) for k in OMOMO_METRICS}
+        return {k: {"macro_mean_per_window": v} for k, v in primary.items()}, primary, {}
     metrics = {key: {
         "macro_mean_per_window": float(np.mean([r["metrics"][key] for r in rows])),
         "frame_weighted_mean": float(np.average([r["metrics"][key] for r in rows],
@@ -116,7 +123,7 @@ def aggregate_reports(rows):
 def add_protocol_arguments(parser):
     parser.add_argument("--profile", choices=("tridi", "native", "auto"), default="tridi",
                         help="tridi: evaluate at 1fps, train reference at 10fps; native: all frames")
-    parser.add_argument("--eval-fps", type=float, help="Override evaluation rate; 0 keeps all native frames")
+    parser.add_argument("--eval-fps", type=float, help="Override all task rates. OMOMO defaults to all frames (0)")
     parser.add_argument("--train-reference-fps", type=float, help="SD train-reference rate; 0 keeps all frames")
     parser.add_argument("--generation-frame", choices=("pelvis", "native"), default="pelvis",
                         help="Coordinates for NN object centers; human features are always pelvis-relative")

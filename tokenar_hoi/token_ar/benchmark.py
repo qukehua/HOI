@@ -17,7 +17,7 @@ from .codecs import load_codecs
 from .contact_offset import contact_decode_threshold
 from .data import MotionDataset
 from .evaluate import ProbabilityDecoder
-from .evaluation_protocol import (MODE_DESCRIPTIONS, add_protocol_arguments, aggregate_reports, fingerprint,
+from .evaluation_protocol import (MODE_DESCRIPTIONS, OMOMO_PROTOCOL, add_protocol_arguments, aggregate_reports, fingerprint,
                                   frame_plan, protocol_options, window_selection)
 from .metrics import generation_feature_kind, generation_features, generation_metrics, reconstruction
 from .sample import complete, output_frame
@@ -118,6 +118,13 @@ def benchmark(checkpoint, output, *, modes=None, split="val", seed=42, temperatu
         evaluator_model, _ = load_evaluator(evaluator_path, config["dataset"], geometry.support_hash,
                                             text_dataset.records, device)
     plan = frame_plan(dataset.records, protocol["eval_fps"])
+    # The default TriDi rate still applies to NN features and the other tasks.
+    full_human = "101" in modes and eval_fps is None and protocol["eval_fps"] != 0
+    if "101" in modes:
+        protocol["object_to_human"] = dict(version=OMOMO_PROTOCOL, evaluation_joints=24,
+                                           eval_fps=0. if full_human else protocol["eval_fps"],
+                                           aggregation="macro_mean_per_window", joint_error_unit="cm")
+    coverage = frame_plan(dataset.records, 0.) if full_human else plan
     output.mkdir(parents=True)
     reports, bags, ids, meshes = {}, {}, [], {}
     coarse_reports, figure_predictions = {}, []
@@ -125,12 +132,14 @@ def benchmark(checkpoint, output, *, modes=None, split="val", seed=42, temperatu
     total = len(dataset) if limit is None else min(limit, len(dataset))
     for index in range(total):
         record_index, start, end = dataset.windows[index]
-        selected, frame_ids = window_selection(plan[record_index], start, end)
-        if not len(selected):
+        selected, _ = window_selection(plan[record_index], start, end)
+        covered, frame_ids = window_selection(coverage[record_index], start, end)
+        if not len(covered):
             continue
         batch = move_batch(next(iter(DataLoader(dataset, batch_sampler=[[index]]))), device)
         caption = batch["text"][0]
-        settings = [(mode, *row) for mode in modes for row in evaluation_settings(mode, caption)]
+        settings = [(mode, *row) for mode in modes if len(selected) or mode == "101"
+                    for row in evaluation_settings(mode, caption)]
         if not settings:
             continue
         entry = dataset.records[record_index]
@@ -143,12 +152,14 @@ def benchmark(checkpoint, output, *, modes=None, split="val", seed=42, temperatu
         reference_digest.update(fingerprint([mesh_hash, entry["object_mesh_scale"]]).encode())
         n = end - start
         valid = torch.as_tensor(selected, device=device)
+        covered_index = torch.as_tensor(covered, device=device)
         for key in MODALITIES:
-            reference_digest.update(batch[key][0, valid].cpu().numpy().astype("<f4").tobytes())
+            reference_digest.update(batch[key][0, covered_index].cpu().numpy().astype("<f4").tobytes())
         ids.extend(frame_ids)
         canonical, _ = codecs.canonical_view(batch)
         gt_joints = {}
         for mode, task, condition, prompt in settings:
+            scoring = covered if mode == "101" else selected
             coordinate_frame = output_frame(codecs, mode)
             reference = canonical if coordinate_frame == "human_canonical" else batch
             target = {"human": reference["human"][:, :n], "object": reference["object"][:, :n],
@@ -163,14 +174,14 @@ def benchmark(checkpoint, output, *, modes=None, split="val", seed=42, temperatu
             if refined:
                 coarse_states = {name: values[name][None] for name in MODALITIES}
                 coarse_report = reconstruction(coarse_states, target, geometry, mode, vertices,
-                                               ProbabilityDecoder(), .5, selected)
+                                               ProbabilityDecoder(), .5, scoring)
                 coarse_reports.setdefault(key, []).append(coarse_report)
                 with torch.no_grad():
                     values, _ = correction(values, mode, batch["object_bps"][0], batch["gender"][0],
                                             float(batch["fps"][0]), geometry,
                                             torch.tensor(vertices, device=device, dtype=torch.float32))
             states = {name: values[name][None] for name in ("human", "object", "contact")}
-            report = reconstruction(states, target, geometry, mode, vertices, ProbabilityDecoder(), .5, selected)
+            report = reconstruction(states, target, geometry, mode, vertices, ProbabilityDecoder(), .5, scoring)
             if evaluator_model is not None and task == "text_to_hoi":
                 predicted = {name: values[name].detach().to("cpu")[None] for name in MODALITIES}
                 predicted.update(valid_frames=torch.ones(1, values["human"].shape[0], dtype=torch.bool),
@@ -179,13 +190,13 @@ def benchmark(checkpoint, output, *, modes=None, split="val", seed=42, temperatu
             report.update(mode=mode, condition=condition, task=task, refined=refined, coordinate_frame=coordinate_frame,
                           text_condition=bool(str(prompt).strip()), mode_description=MODE_DESCRIPTIONS[mode],
                           sequence_id=entry["sequence_id"], window_start=start, input_frames=n,
-                          selected_local_indices=selected.tolist())
+                          selected_local_indices=scoring.tolist())
             if coarse_report is not None:
                 report["coarse_metrics"] = coarse_report["metrics"]
             with (output / "per_clip.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(report, allow_nan=False) + "\n")
             reports.setdefault(key, []).append(report)
-            if mode[0] == "1" or mode[1] == "1":
+            if len(selected) and (mode[0] == "1" or mode[1] == "1"):
                 kind = generation_feature_kind(mode)
                 with torch.no_grad():
                     _, pred_joints = geometry(states["human"][:, valid], target["gender"])
@@ -273,7 +284,7 @@ def _print_tasks(tasks):
         row = human.get(condition)
         if not row:
             continue
-        print(f"object-to-human {condition}: HandJPE={row['HandJPE']:.4f}m MPJPE={row['MPJPE']:.4f}m "
+        print(f"object-to-human {condition}: HandJPE={row['HandJPE']:.4f}cm MPJPE={row['MPJPE']:.4f}cm "
               f"C_prec={row['C_prec']:.4f} C_rec={row['C_rec']:.4f} C_acc={row['C_acc']:.4f} "
               f"c%={row['c_percent']:.4f}", flush=True)
     obj = tasks.get("human_to_object", {})

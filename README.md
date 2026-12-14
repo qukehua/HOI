@@ -107,6 +107,10 @@ The size ablation uses the same tasks, codebooks, and hyperparameters with Qwen3
 
 With canonical-scene codecs, text-to-HOI generates directly in canonical coordinates, and the evaluator transforms each ground-truth window into canonical coordinates for scoring. Object-to-human uses the ground-truth human's first-frame horizontal position and yaw to canonicalize the observed object trajectory. Training validation scores that task in the same canonical frame. Resuming an older run starts a new composite validation baseline and recomputes the affected best scores.
 
+**Object-to-human (`101`, both text conditions)** uses the [OMOMO 24-joint evaluation](https://github.com/lijiaman/omomo_release/blob/main/evaluation_metrics.py#L248-L394) with joint errors displayed in **cm** as in Uni-HOI Table 2. [OMOMO's hand points](https://github.com/lijiaman/omomo_release/blob/main/trainer_full_body_manip_diffusion.py#L87-L93) are the middle finger bases (SMPL-X 28 and 43, indices 25 and 40 in our 73 joints). HandJPE uses those two positions without centering. MPJPE subtracts each pose's own pelvis per frame and averages over the 22 body joints and both hand points.
+
+Each frame counts once. Contact means at least one hand point is strictly closer than 5 cm to an observed object vertex. Precision, recall, accuracy and predicted / real contact rates are fractions. Undefined precision or recall is zero. Scores are computed per window and averaged with equal window weight. Validation scores all valid frames for `101`. Offline `--eval-fps` can explicitly override that default. The protocol `omomo_24j_cm_v1` keeps one rollout per condition and window. Resuming a checkpoint from the old protocol resets the composite baseline, composite best and object-to-human best at the next paper validation.
+
 R-Precision and Matching Score use L2-normalized text and motion embeddings. FID and Diversity use raw motion embeddings. Compare text alignment scores from runs that use the same embedding protocol.
 
 ## Evaluation

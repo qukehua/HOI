@@ -15,6 +15,7 @@ from .body import digest_file
 from .checkpoint import read_metadata
 from .codecs import load_codecs
 from .data import MotionDataset
+from .evaluation_protocol import OMOMO_PROTOCOL
 from .model import build_model
 from .sequence import SequenceBuilder, build_training_batch
 from .tasks import (TASK_MODES, choose_mode, condition_key, require_task_modes, task_mean,
@@ -187,6 +188,8 @@ def run(config, resume=None):
                 "num_processes": accelerator.num_processes}
     if codecs.config.canonical_scene and (fid_selection or paper_selection):
         metadata["validation_coordinate_frame"] = "human_canonical_v1"
+    if paper_selection:
+        metadata["object_to_human_protocol"] = OMOMO_PROTOCOL
     if old:
         for key in ("codec_sha256", "manifest_sha256", "support_sha256", "num_processes"):
             if old[key] != metadata[key]:
@@ -212,6 +215,11 @@ def run(config, resume=None):
             task_best.pop("text_to_hoi", None)
             task_best.pop("object_to_human", None)
             accelerator.print("Resetting affected validation best scores for canonical-frame evaluation", flush=True)
+        if paper_selection and old.get("object_to_human_protocol") != OMOMO_PROTOCOL:
+            best = float("inf")
+            baseline.clear()
+            task_best.pop("object_to_human", None)
+            accelerator.print("Resetting composite and object-to-human scores for OMOMO evaluation", flush=True)
     else:
         step, epoch, skip, best = 0, 0, 0, float("inf")
         set_seed(config.get("seed", 42), device_specific=True)

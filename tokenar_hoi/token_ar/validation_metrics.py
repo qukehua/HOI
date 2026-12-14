@@ -18,7 +18,7 @@ from . import MODALITIES
 from .body import BodyGeometry
 from .evaluate import ProbabilityDecoder
 from .evaluate_motion_text import figure_table, score_motion_pairs
-from .evaluation_protocol import aggregate_reports, frame_plan, window_selection
+from .evaluation_protocol import OMOMO_METRICS, aggregate_reports, frame_plan, window_selection
 from .metrics import reconstruction
 from .sample import complete
 from .tasks import (TASK_MODES, evaluation_settings, human_to_object_row, object_to_human_row,
@@ -61,7 +61,7 @@ def flatten(tasks):
     out["val/text_to_hoi/Diversity_real"] = text["Diversity_real"]
     for condition in ("without_text", "with_text"):
         row = tasks["object_to_human"][condition]
-        for name in ("HandJPE", "MPJPE", "C_prec", "C_rec", "C_acc", "c_percent"):
+        for name in OMOMO_METRICS:
             out[f"val/object_to_human/{condition}/{name}"] = row[name]
     for name in ("Ec", "Ev2v"):
         out[f"val/human_to_object/{name}"] = tasks["human_to_object"][name]
@@ -100,8 +100,6 @@ class PaperValidator:
             index = self.indices[order]
             record_index, start, end = self.dataset.windows[index]
             selected, _ = window_selection(self.plan[record_index], start, end)
-            if not len(selected):
-                continue
             batch = move_batch(batch, device)
             entry = self.dataset.records[record_index]
             vertices = self._vertices(entry)
@@ -110,6 +108,8 @@ class PaperValidator:
             valid = batch["valid_frames"][:, :n]
             caption = batch["text"][0]
             for mode in TASK_MODES:
+                if mode != "101" and not len(selected):
+                    continue
                 for task, condition, prompt in evaluation_settings(mode, caption):
                     values, _ = complete(model, codecs, builder, batch, mode, prompt,
                                          seed + index * 1009 + (0 if condition == "with_text" else 17),
@@ -124,8 +124,9 @@ class PaperValidator:
                               "surface_contact": batch["contact"][:, :n], "gender": batch["gender"],
                               "valid_frames": valid}
                     states = {k: values[k][None] for k in MODALITIES}
+                    # OMOMO evaluates the complete unpadded window, independently of the TriDi lattice.
                     report = reconstruction(states, target, self.geometry, mode, vertices,
-                                            ProbabilityDecoder(), .5, selected)
+                                            ProbabilityDecoder(), .5, None if mode == "101" else selected)
                     reports.setdefault(report_key(mode, condition), []).append(report)
         if len(figure_pairs) < 2 or not all(key in reports for key in ("101/without_text", "101/with_text", "011")):
             raise ValueError("Paper validation saw too few usable windows; raise validation_windows "

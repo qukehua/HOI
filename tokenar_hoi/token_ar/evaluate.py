@@ -24,7 +24,7 @@ class ProbabilityDecoder:
         return probabilities
 
 
-def evaluate(prediction, reference, manifest, checkpoint, output, device="cpu", eval_fps=1.,
+def evaluate(prediction, reference, manifest, checkpoint, output, device="cpu", eval_fps=None,
              contact_support=None, body_models="data/smplx_models"):
     if Path(output).exists():
         raise FileExistsError(output)
@@ -75,6 +75,8 @@ def evaluate(prediction, reference, manifest, checkpoint, output, device="cpu", 
     elif coordinate_frame != "native":
         raise ValueError(f"Invalid coordinate frame for mode {mode}: {coordinate_frame}")
     split_rows = [r for r in rows if r["split"] == row["split"]]
+    if eval_fps is None:
+        eval_fps = 0. if mode == "101" else 1.
     plan = frame_plan(split_rows, eval_fps)
     ref_index = split_rows.index(row)
     selected, frame_ids = window_selection(plan[ref_index], start, start + n)
@@ -101,7 +103,7 @@ def main():
     for key in ("prediction", "reference", "manifest", "checkpoint", "output"):
         parser.add_argument("--" + key, required=True)
     parser.add_argument("--device", default="cpu")
-    parser.add_argument("--eval-fps", type=float, default=1.)
+    parser.add_argument("--eval-fps", type=float, help="Default: all frames for 101, 1 fps otherwise")
     parser.add_argument("--contact-support")
     parser.add_argument("--body-models", default="data/smplx_models")
     print(evaluate(**vars(parser.parse_args())))

@@ -9,6 +9,7 @@ Masks are H/O/C with 1 = generate. The vocabulary contains only these tokens:
 import torch
 
 from . import MODES
+from .evaluation_protocol import OMOMO_METRICS, OMOMO_PROTOCOL
 
 TASKS = {
     "text_to_hoi": "111",
@@ -30,14 +31,16 @@ TASK_PROTOCOL = {
     "object_to_human": {
         "mode": "101",
         "condition": "observed object motion; report without_text and with_text separately",
-        "HandJPE": "lower; world-frame metres over joints 20:52 (both wrists and 30 hand joints)",
-        "MPJPE": "lower; world-frame metres over the 22 body joints",
+        "protocol": OMOMO_PROTOCOL,
+        "HandJPE": "lower, uncentered left_middle1 and right_middle1",
+        "MPJPE": "lower, 22 body joints and both hand points relative to each frame's pelvis",
         "C_prec": "higher",
         "C_rec": "higher",
         "C_acc": "higher; fraction, not percent",
-        "c_percent": "higher; fraction of frames with any body vertex within 5cm of the object",
-        "contact": "690 object-frame nearest points plus capped distance; binary contact is under 5cm",
-        "units": "joint errors in metres; multiply by 100 for centimetres",
+        "c_percent": "fraction of frames with hand contact",
+        "contact": "per frame, either hand point strictly under 5 cm from an observed object vertex",
+        "aggregation": "equal mean across evaluated windows",
+        "units": "joint errors in centimetres, contact fractions",
     },
     "human_to_object": {
         "mode": "011",
@@ -125,23 +128,10 @@ def report_key(mode, condition):
     return mode
 
 
-def contact_fractions(counts):
-    tp, fp, fn, tn = (int(counts[name]) for name in ("TP", "FP", "FN", "TN"))
-    total = tp + fp + fn + tn
-    if total <= 0:
-        raise ValueError("Contact counts are empty")
-    return {"C_prec": tp / (tp + fp) if tp + fp else 0.,
-            "C_rec": tp / (tp + fn) if tp + fn else 0.,
-            "C_acc": (tp + tn) / total}
-
-
 def object_to_human_row(bundle):
-    primary, micro = bundle["primary"], bundle["micro"]
-    row = {"HandJPE": primary["HandJPE"], "MPJPE": primary["MPJPE_BODY"],
-           **contact_fractions(micro["SBJ_CONTACT"]),
-           "c_percent": primary["c_percent"], "c_percent_real": primary["c_percent_real"],
-           "evaluated_windows": bundle["windows"], "frames": bundle["frames"]}
-    return row
+    return {**{k: bundle["primary"][k] for k in OMOMO_METRICS},
+            "protocol": OMOMO_PROTOCOL, "joint_error_unit": "cm",
+            "evaluated_windows": bundle["windows"], "frames": bundle["frames"]}
 
 
 def human_to_object_row(bundle):

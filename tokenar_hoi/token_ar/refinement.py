@@ -74,14 +74,15 @@ def nearest_surface(points, pose, vertices):
     return (local - near).norm(dim=-1), near, local
 
 
-def object_vertex_mse(pred, target, vertices):
+def object_vertex_mse(pred, target, vertices, *, per_frame=False):
     """Exact all-vertex squared error using mesh moments, without T x V meshes."""
     mean = vertices.mean(0)
     centered = vertices - mean
     covariance = centered.T @ centered / len(vertices)
     delta = rotation6d_to_matrix(pred[:, 3:]) - rotation6d_to_matrix(target[:, 3:])
     shift = (delta @ mean) + pred[:, :3] - target[:, :3]
-    return ((delta @ covariance * delta).sum((-1, -2)) + shift.square().sum(-1)).mean() / 3
+    squared = (delta @ covariance * delta).sum((-1, -2)) + shift.square().sum(-1)
+    return squared / 3 if per_frame else squared.mean() / 3
 
 
 def balanced_mean(error, contact):

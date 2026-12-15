@@ -7,7 +7,7 @@ from torch.utils.data import DataLoader
 from ..runtime import move_batch, write_json
 from . import MODALITIES
 from .body import digest_file
-from .codecs import canonicalize
+from .vae.codecs import canonicalize
 from .embedding_metrics import MOTION_TEXT_PROTOCOL, embedding_scores
 from .evaluation_protocol import fingerprint
 from .motion_text import EvaluatorDataset, VIEWS, load_evaluator

@@ -24,6 +24,8 @@ conda activate tokenar
 pip install -r requirements.txt
 ```
 
+For optional MP4 visualization, also install `pip install "imageio[ffmpeg]"`.
+
 Place the body models under `data/smplx_models/`. SMPL-H is the Extended SMPL+H model from the [MANO download page](https://mano.is.tue.mpg.de/download.php). SMPL-X is from the [SMPL-X download page](https://smpl-x.is.tue.mpg.de/download.php).
 
 ```text
@@ -69,6 +71,67 @@ python -m tokenar_hoi.token_ar.interact_convert \
 
 For OMOMO, replace the manifest with `data/processed/omomo_correct.jsonl` and the output with `data/parametric_assets/omomo/sequences`. For GRAB, use `data/processed/grab_correct.jsonl` and `data/parametric_assets/grab/sequences`.
 
+## Training routes
+
+The code lives in `tokenar_hoi/token_ar/`. The old VQ and backbone module names still forward to the new packages.
+
+| Package | Role | Checkpoint |
+| --- | --- | --- |
+| `vae/` | Human, object, contact VQ models, training and reconstruction evaluation | `best.pt` |
+| `stage1/` | Shared Qwen backbone, task sequences and validation | Full AR model, tokenizer, codecs |
+| `stage2/` | One LoRA per task, teacher-forced SFT | Adapter referencing Stage 1 |
+| `stage3/` | GRPO, interaction phases, temporal and modality-specific credit | New adapter referencing Stage 1 or Stage 2 |
+
+Choose one route. Run from the repository root. Add `--dry-run` to inspect the commands first.
+
+```bash
+python -m tokenar_hoi.token_ar.pipeline --route 1   --dataset omomo --size 4b
+python -m tokenar_hoi.token_ar.pipeline --route 12  --dataset omomo --size 4b --mode 101
+python -m tokenar_hoi.token_ar.pipeline --route 123 --dataset omomo --size 4b --mode 101
+python -m tokenar_hoi.token_ar.pipeline --route 13  --dataset omomo --size 4b --mode 101
+```
+
+All four routes start with VQ. The digits select which stages follow it. The launcher reuses configured VQ and evaluator weights if present and trains missing ones. Stage 1 uses the existing four-GPU FSDP preset and dataset-specific output directory. Choose `--size 9b` for the larger backbone. For an existing Stage 1 run pass `--source` to skip all preceding training. The source metadata determines dataset and backbone. A run directory selects its task-specific best checkpoint, falling back to `best.json`. A complete checkpoint directory pins a specific step.
+
+### Reuse one backbone for controlled experiments
+
+```bash
+python -m tokenar_hoi.token_ar.pipeline --route 12 --mode 101 --source runs/token_ar/omomo/qwen35_4b_tasks3 --output runs/omomo_sft
+python -m tokenar_hoi.token_ar.pipeline --route 123 --mode 101 --source runs/omomo_sft/stage2 --output runs/omomo_sft_rl --variant all
+python -m tokenar_hoi.token_ar.pipeline --route 13 --mode 101 --source runs/token_ar/omomo/qwen35_4b_tasks3 --output runs/omomo_rl --variant all
+```
+
+`--mode 111` requires captions, `101` uses the Stage 1 object conditioning with optional text, and `011` omits text. Train each task independently. For `101`, set `text_dropout` to 0 for object plus text on captioned windows, 1 for object alone or 0.5 for both. Validation reports both conditions. The frozen parent includes motion embeddings, geometry encoder, head, VQ and any prior adapter. Only the new low-rank weights in the selected attention projections are trained. The default rank and alpha are 32 each.
+
+Stage 2 and Stage 3 default to one device. `--workers 4` uses local DDP with a complete frozen model per GPU. Each GPU must fit the full model and activations. For a smaller memory footprint reduce the SFT batch or GRPO group size (minimum 2). The supplied budgets are starting points for experiments. Override the YAMLs with `--stage2-config` and `--stage3-config`. External `torchrun` is supported for individual post-training modules with no extra workers flag.
+
+### Stage 3 ablations
+
+`--variant all` trains all four variants independently from the same checkpoint. The default is `fine` alone. Stage 3 samples four sequences per prompt per worker, using the full softmax within the requested modality. Each outer step samples fresh groups and performs two clipped updates with fixed old log probabilities and a categorical KL penalty to the frozen parent. Stage 2 counts optimizer updates. Stage 3 counts rollout groups per rank.
+
+| Variant | Optimization signal | Comparison |
+| --- | --- | --- |
+| `plain` | Sequence-level pose/hand or object trajectory reward for generated motion | GRPO control |
+| `base` | Adds decoded contact, hand proximity and agreement between generated geometry and contact distances | Combined geometry rewards vs plain |
+| `phase` | Adds phase-specific scores, with one advantage per sequence | Phase awareness vs base |
+| `fine` | Same scalar reward as phase, with 60% local and 40% sequence advantage | Credit assignment vs phase |
+
+Training GT hand distances define phases separately for each hand at 5 cm. Approach rewards closing the gap, contact rewards reaching the object, hold rewards following the reference hand velocity in object coordinates, and release rewards separation. Free frames penalize spurious contact. The transition horizon defaults to 0.25 seconds. Geometry uses nearest mesh vertices and the existing 690 contact supports. These are paired kinematic rewards, with no physics simulator or penetration guarantee. GT phase labels are only used in training. In `fine`, frame scores are pooled by VQ stride, smoothed over adjacent bins and assigned in interleaved H/O/C order. Each generated modality has a separate score plus shared interaction terms. This is a local credit heuristic.
+
+Each run logs the initial parent validation and subsequent greedy rollouts to `metrics.jsonl`. The launcher writes `stage3/comparison.json` with final-step validation metrics and signed differences between adjacent variants. For errors a negative delta is better. Verify gains on the test split using the same protocol and data for all runs. The per-task best checkpoint follows the Stage 1 primary metric, independent of training rewards.
+
+### Resume and evaluate adapters
+
+Keep each parent checkpoint and its relative location. Moving an entire run tree together preserves relative links. A post-training checkpoint contains `adapter.pt`, `optimizer.pt`, metadata and a completion marker. Resume from the latest complete checkpoint with matching config, mode, variant and worker count. The maximum step budget can increase.
+
+```bash
+python -m tokenar_hoi.token_ar.stage2.train --resume runs/omomo_sft/stage2/checkpoint-0005000 --max-steps 6000
+python -m tokenar_hoi.token_ar.stage3.train --resume runs/omomo_sft_rl/stage3/fine/checkpoint-0001000 --max-steps 1200
+python -m tokenar_hoi.token_ar.benchmark --checkpoint runs/omomo_sft_rl/stage3/fine/checkpoint-0001000 --modes 101 --split test --device cuda:0 --output runs/omomo_test_fine
+```
+
+Sampling, benchmarking, visualization and refinement also accept these checkpoint directories. For mode 111 pass the matching evaluator to benchmark. Use the individual training commands below for manual VQ or Stage 1 training.
+
 ## Training
 
 **Motion–text evaluator.** Train before VQ selection-by-FID. Configs: `config/evaluator_behave.yaml`, `config/evaluator_omomo.yaml`, `config/evaluator_grab.yaml`.
@@ -80,13 +143,13 @@ python -m tokenar_hoi.token_ar.train_evaluator --config config/evaluator_behave.
 
 Checkpoints land at `runs/token_ar/<dataset>/motion_text_evaluator/last.pt`.
 
-**VQ-VAE.** Each dataset uses three residual EMA tokenizers with temporal stride 2 (`gpus: 1`, `batch_size: 512`, `max_steps: 150000`). Human / object / contact train for 150k / 100k / 100k steps. The human loss also matches the scene-space pelvis position, its frame-to-frame displacement, and the frame-to-frame displacements of the other 21 body joints. The training and validation logs report these errors in cm or cm/frame. The supplied presets select `best.pt` by the validation geometry score.
+**VQ-VAE.** Each dataset uses three residual EMA tokenizers with temporal stride 2 (`gpus: 1`, `batch_size: 512`, `max_steps: 150000`). The per-modality update limits are set by `modality_steps` in each preset. The human loss also matches the scene-space pelvis position, its frame-to-frame displacement, and the frame-to-frame displacements of the other 21 body joints. The training and validation logs report these errors in cm or cm/frame. The supplied presets select `best.pt` by the validation geometry score.
 
 ```bash
 conda activate tokenar
-python -m tokenar_hoi.token_ar.train_codecs --config config/vq_behave.yaml
-python -m tokenar_hoi.token_ar.train_codecs --config config/vq_omomo.yaml
-python -m tokenar_hoi.token_ar.train_codecs --config config/vq_grab.yaml
+python -m tokenar_hoi.token_ar.vae.train --config config/vq_behave.yaml
+python -m tokenar_hoi.token_ar.vae.train --config config/vq_omomo.yaml
+python -m tokenar_hoi.token_ar.vae.train --config config/vq_grab.yaml
 ```
 
 Checkpoints are `runs/token_ar/<dataset>/vae12.1/{last,best}.pt`. Resume with `--resume` and that run's `last.pt`.
@@ -96,7 +159,7 @@ Checkpoints are `runs/token_ar/<dataset>/vae12.1/{last,best}.pt`. Resume with `-
 ```bash
 conda activate tokenar
 accelerate launch --config_file config/accelerate_qwen35_4gpu.yaml \
-  --module tokenar_hoi.token_ar.train --config config/qwen35_4b_behave.yaml
+  --module tokenar_hoi.token_ar.stage1.train --config config/qwen35_4b_behave.yaml
 ```
 
 Swap the config for OMOMO (`config/qwen35_4b_omomo.yaml`) or GRAB (`config/qwen35_4b_grab.yaml`). Resume with `--resume runs/token_ar/<dataset>/<run>/checkpoint-XXXXXXX` and the same process count. Modes `111` / `101` / `011` are trained jointly; `text_dropout: 0.5` applies only to object-to-human.
@@ -117,7 +180,7 @@ R-Precision and Matching Score use L2-normalized text and motion embeddings. FID
 
 ```bash
 conda activate tokenar
-python -m tokenar_hoi.token_ar.evaluate_codecs \
+python -m tokenar_hoi.token_ar.vae.evaluate \
   --checkpoint runs/token_ar/behave/vae12.1/best.pt \
   --evaluator runs/token_ar/behave/motion_text_evaluator/last.pt \
   --split val --device cuda:0 \

@@ -1,0 +1,27 @@
+stage: 3
+mode: "101"
+seed: 42
+dtype: bfloat16
+cpu_threads: 4
+text_dropout: 0.5
+gradient_clip: 1.0
+validation_windows: 32
+use_swanlab: false
+swanlab_project: HOI
+lora:
+  rank: 32
+  alpha: 32
+  targets: [q_proj, k_proj, v_proj, o_proj, in_proj_qkv, out_proj]
+learning_rate: 0.000005
+batch_size: 1
+max_steps: 1000
+validate_every: 100
+log_every: 5
+group_size: 4
+updates_per_group: 2
+temperature: 1.0
+clip: 0.2
+kl_beta: 0.05
+variant: fine
+phase_seconds: 0.25
+local_weight: 0.6

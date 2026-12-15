@@ -31,7 +31,7 @@ from ..geometry import rotation6d_to_matrix
 from ..runtime import move_batch
 from . import MODALITIES, MODES
 from .body import decode_full, digest_file
-from .codecs import canonicalize, load_codecs
+from .vae.codecs import canonicalize, load_codecs
 from .data import MotionDataset
 from .interact_convert import load_object_vertices
 from .tasks import TASKS, TASK_OF_MODE
@@ -385,7 +385,7 @@ def visualize_backbone(checkpoint, output, *, task=None, mode=None, split="val",
                        window=120, device="cuda:0", dtype="bfloat16", temperature=1.0, top_k=50,
                        text_conditioned=None, text=None, manifest=None, contact_support=None,
                        body_models="data/smplx_models", max_object_faces=8000, refiner=None):
-    from .checkpoint import load_run
+    from .checkpoint import codec_path, load_run
     from .body import BodyGeometry
 
     if task and mode and TASKS[task] != mode:
@@ -414,7 +414,7 @@ def visualize_backbone(checkpoint, output, *, task=None, mode=None, split="val",
     manifest = manifest or saved["config"].get("manifest")
     if not manifest:
         raise ValueError("Checkpoint has no manifest; pass --manifest")
-    codecs, _ = load_codecs(Path(checkpoint) / "codecs.pt", dataset_name, saved["support_sha256"], device)
+    codecs, _ = load_codecs(codec_path(checkpoint), dataset_name, saved["support_sha256"], device)
     geometry = BodyGeometry(dataset_name, support, body_models).to(device_t)
     dataset = MotionDataset(manifest, split, dataset_name, geometry.support_hash, window,
                              contact_support=support, body_models=body_models)

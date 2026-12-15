@@ -12,8 +12,8 @@ from ..mesh_geometry import load_mesh_asset
 from ..runtime import move_batch, write_json
 from . import MODALITIES, MODES
 from .body import BodyGeometry, digest_file
-from .checkpoint import load_run
-from .codecs import load_codecs
+from .checkpoint import codec_path, load_run
+from .vae.codecs import load_codecs
 from .contact_offset import contact_decode_threshold
 from .data import MotionDataset
 from .evaluate import ProbabilityDecoder
@@ -92,7 +92,7 @@ def benchmark(checkpoint, output, *, modes=None, split="val", seed=42, temperatu
     model, builder, saved = load_run(checkpoint, device, dtype)
     config = saved["config"]
     window = config.get("window", 120)
-    codecs, _ = load_codecs(Path(checkpoint) / "codecs.pt", config["dataset"], saved["support_sha256"], device)
+    codecs, _ = load_codecs(codec_path(checkpoint), config["dataset"], saved["support_sha256"], device)
     geometry = BodyGeometry(config["dataset"], config["contact_support"], body_models).to(device)
     correction, cache_text = None, None
     if refiner:

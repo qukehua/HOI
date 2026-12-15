@@ -11,8 +11,8 @@ from ..runtime import move_batch, write_json
 from . import MODALITIES, MODES
 from .tasks import TASK_MODES
 from .body import BodyGeometry, digest_file
-from .checkpoint import load_run
-from .codecs import load_codecs
+from .checkpoint import codec_path, load_run
+from .vae.codecs import load_codecs
 from .data import MotionDataset
 from .sample import complete, output_frame
 
@@ -36,7 +36,7 @@ def prepare(checkpoint, output, device="cuda:0", dtype="bfloat16", modes=None,
     model, builder, saved = load_run(checkpoint, device, dtype)
     model.requires_grad_(False)
     cfg = saved["config"]
-    codecs, _ = load_codecs(checkpoint / "codecs.pt", cfg["dataset"], saved["support_sha256"], device)
+    codecs, _ = load_codecs(codec_path(checkpoint), cfg["dataset"], saved["support_sha256"], device)
     geometry = BodyGeometry(cfg["dataset"], cfg["contact_support"], body_models)
     if geometry.support_hash != saved["support_sha256"]:
         raise ValueError("Contact support changed")

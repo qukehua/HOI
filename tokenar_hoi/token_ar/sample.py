@@ -12,9 +12,9 @@ from ..runtime import move_batch
 from . import ARCHITECTURE, MODALITIES, MODES
 from .tasks import TASKS
 from .body import BodyGeometry, digest_file, standard_parameters
-from .checkpoint import load_run
+from .checkpoint import codec_path, load_run
 from .canonical import restore_scene
-from .codecs import canonicalize, load_codecs
+from .vae.codecs import canonicalize, load_codecs
 from .contact_offset import CONTACT_CAP, contact_active, contact_decode_threshold
 from .data import MotionDataset, load_record
 from .refinement import check_sampler, load_refiner
@@ -27,8 +27,7 @@ def output_frame(codecs, mode):
 
 
 @torch.no_grad()
-def complete(model, codecs, builder, batch, mode, text=None, seed=42, temperature=1., top_k=50, *,
-             canonical_output=False):
+def generation_prompt(codecs, builder, batch, mode, text=None):
     if mode not in MODES or len(batch["valid_frames"]) != 1:
         raise ValueError("Sampling expects one window and a valid H/O/C mask")
     n = int(batch["valid_frames"][0].sum())
@@ -36,7 +35,6 @@ def complete(model, codecs, builder, batch, mode, text=None, seed=42, temperatur
     # Text-to-HOI has no observed human motion. The decoder already outputs in its training frame.
     # For object-to-human, encode the observed object in the GT human's first-frame coordinates.
     view, anchor = (batch, None) if mode == "111" else codecs.canonical_view(batch)
-    observed = view if canonical_output else batch
     # Do not even run the encoders on unavailable ground-truth modalities.
     known = {k: codecs.models[k].encode(view[k], view["valid_frames"])[0].tolist()
              for k, bit in zip(MODALITIES, mode) if bit == "0"}
@@ -44,7 +42,15 @@ def complete(model, codecs, builder, batch, mode, text=None, seed=42, temperatur
     example, order = builder.example(known, mode, prompt, n, float(batch["fps"][0]),
                                      "male" if batch["gender"][0] else "female", codecs.config.dataset,
                                      training=False, token_count=token_count)
-    request = (example["input_ids"], order, batch["object_bps"], seed, temperature, top_k)
+    return example["input_ids"], order, known, view, anchor, n
+
+
+@torch.no_grad()
+def complete(model, codecs, builder, batch, mode, text=None, seed=42, temperature=1., top_k=50, *,
+             canonical_output=False):
+    prefix, order, known, view, anchor, n = generation_prompt(codecs, builder, batch, mode, text)
+    observed = view if canonical_output else batch
+    request = (prefix, order, batch["object_bps"], seed, temperature, top_k)
     # Root embeddings stay sharded until FSDP enters forward. A direct generate_codes
     # call sees a 1-D flat shard and F.embedding rejects it.
     generated = (model(generation=request) if hasattr(model, "_fsdp_wrapped_module")
@@ -82,7 +88,7 @@ def sample(checkpoint, manifest, reference, output, mode, frames=120, start=0, s
     support = contact_support or saved["config"]["contact_support"]
     if digest_file(support) != saved["support_sha256"]:
         raise ValueError("Contact surface support changed")
-    codecs, _ = load_codecs(Path(checkpoint) / "codecs.pt", dataset_name, saved["support_sha256"], device)
+    codecs, _ = load_codecs(codec_path(checkpoint), dataset_name, saved["support_sha256"], device)
     geometry = BodyGeometry(dataset_name, support, body_models).to(device)
     entry = next((r for r in read_manifest(manifest) if Path(r["path"]).resolve() == Path(reference).resolve()), None)
     if entry is None:

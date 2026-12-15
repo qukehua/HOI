@@ -105,6 +105,20 @@ python -m tokenar_hoi.token_ar.pipeline --route 13 --mode 101 --source runs/toke
 
 Stage 2 and Stage 3 default to one device. `--workers 4` uses local DDP with a complete frozen model per GPU. Each GPU must fit the full model and activations. For a smaller memory footprint reduce the SFT batch or GRPO group size (minimum 2). The supplied budgets are starting points for experiments. Override the YAMLs with `--stage2-config` and `--stage3-config`. External `torchrun` is supported for individual post-training modules with no extra workers flag.
 
+### Diagnose a Stage 3 stall
+
+Step 0 validates the parent on rank 0. Step 1 is logged after every rank has sampled its group, scored it, finished all updates and synchronized metrics. Use a fresh directory for each probe.
+
+```bash
+HOI_TRACE=1 CUDA_VISIBLE_DEVICES=0,1,2,3 python -m tokenar_hoi.token_ar.stage3.train \
+  --source runs/omomo_sft/stage2 --mode 101 --variant fine --workers 4 \
+  --max-steps 1 --validation-windows 2 --cpu-sync --output runs/omomo_rl_probe
+```
+
+`HOI_TRACE=1` waits for local CUDA work at phase boundaries and prints the next operation, rank, elapsed time and memory use. Disable tracing for timing and full runs. To check the default DDP path, omit `--cpu-sync` and change the output directory. A single worker skips distributed communication.
+
+With `--cpu-sync`, Stage 3 keeps the model on each GPU and uses CPU Gloo for barriers, initial adapter broadcast, gradient averaging before clipping and metric reduction. This bypasses NCCL at the cost of extra transfers. The pipeline also accepts `--cpu-sync` for routes `13` and `123`. Keep the flag when resuming such runs. For full training start from the original parent in a fresh directory with the normal validation set and step budget.
+
 ### Stage 3 ablations
 
 `--variant all` trains all four variants independently from the same checkpoint. The default is `fine` alone. Stage 3 samples four sequences per prompt per worker, using the full softmax within the requested modality. Each outer step samples fresh groups and performs two clipped updates with fixed old log probabilities and a categorical KL penalty to the frozen parent. Stage 2 counts optimizer updates. Stage 3 counts rollout groups per rank.

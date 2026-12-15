@@ -1,15 +1,44 @@
 """Small CPU regressions, independent of datasets and Qwen weights."""
+from datetime import timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
 import torch
+import torch.distributed as dist
 from torch import nn
 
+from .posttrain_dist import sync_adapter_cpu
 from .stage1.model import TokenHOI
 from .stage1.sequence import SequenceBuilder, Vocabulary
 from .stage2.lora import attach, parameters_by_name, reference_policy, restore
 from .stage3.grpo import log_distribution, objective
 from .stage3.rewards import credit, hand_rewards, phases, APPROACH, FREE, TOUCH, HOLD, RELEASE
+
+
+def _check_gloo(rank, url):
+    dist.init_process_group("gloo", init_method=url, rank=rank, world_size=2, timeout=timedelta(seconds=60))
+    try:
+        params = [nn.Parameter(torch.full(shape, float(rank + i))) for i, shape in enumerate([(2, 3), (1, 2)])]
+        sync_adapter_cpu(params, gradients=False)
+        for i, p in enumerate(params):
+            torch.testing.assert_close(p, torch.full_like(p, float(i)))
+            p.grad = torch.full_like(p, float(i + 3 * rank))
+        sync_adapter_cpu(params, gradients=True)
+        for i, p in enumerate(params):
+            torch.testing.assert_close(p.grad, torch.full_like(p, i + 1.5))
+            torch.testing.assert_close(p, torch.full_like(p, float(i)))
+    finally:
+        dist.destroy_process_group()
+
+
+class TestAdapterSync(unittest.TestCase):
+    @unittest.skipUnless(dist.is_available() and dist.is_gloo_available(), "Gloo unavailable")
+    def test_gloo_initialization_and_mean_gradients(self):
+        with TemporaryDirectory() as tmp:
+            url = (Path(tmp).resolve() / "rendezvous").as_uri()
+            torch.multiprocessing.spawn(_check_gloo, nprocs=2, args=(url,))
 
 
 class TinyBackbone(nn.Module):

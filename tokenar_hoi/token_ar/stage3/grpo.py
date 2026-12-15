@@ -2,6 +2,7 @@
 import torch
 
 from .. import MODALITIES
+from ..posttrain_dist import trace
 from ..sample import generation_prompt
 from ..stage2.lora import reference_policy
 from ..tasks import condition_text
@@ -21,11 +22,14 @@ def log_distribution(policy, ids, bps, offsets, size, temperature):
 @torch.no_grad()
 def rollout(model, codecs, builder, batch, geometry, layers, cfg, seed):
     mode, group = cfg["mode"], cfg["group_size"]
+    trace("building rollout prompt")
     text = condition_text(mode, batch["text"][0], cfg["text_dropout"])
     prefix, order, _, view, _, n = generation_prompt(codecs, builder, batch, mode, text)
     temp = cfg["temperature"]
     # Full local softmax: truncated top-k would change the support of importance ratios.
+    trace(f"sampling group={group} frames={n} prefix={len(prefix)} tokens={len(order)}")
     codes, old = model.generate_group(prefix, order, batch["object_bps"], seed, temp, 0, group)
+    trace("VQ decoding and canonicalization")
     values = {}
     for key, bit in zip(MODALITIES, mode):
         if bit == "1":
@@ -41,6 +45,7 @@ def rollout(model, codecs, builder, batch, geometry, layers, cfg, seed):
     # Only here do we introduce paired training targets for the missing modalities.
     if mode == "111":
         view, _ = codecs.canonical_view(batch)
+    trace("scoring geometry and rewards")
     streams, hand, consistency, phase, labels = score_group(values, view, geometry, mode, cfg["phase_seconds"])
     scores, advantages = credit(streams, hand, consistency, phase, order, codecs.config.stride,
                                 cfg["variant"], cfg["local_weight"])
@@ -52,6 +57,7 @@ def rollout(model, codecs, builder, batch, geometry, layers, cfg, seed):
                      builder.vocab.token(actions + offsets)], 1)
     bps = batch["object_bps"].expand(group, -1, -1)
     args = (ids, bps, offsets, builder.vocab.codebook_size, temp)
+    trace("reference forward")
     with reference_policy(layers):
         reference = log_distribution(model, *args)
     stats = {"reward": scores.mean(), "reward_std": scores.std(correction=0),

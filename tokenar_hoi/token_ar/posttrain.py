@@ -20,6 +20,7 @@ from .checkpoint import codec_path, load_run, parent_path, read_metadata
 from .data import MotionDataset
 from .evaluation_protocol import OMOMO_PROTOCOL
 from .motion_text import EvaluatorDataset, load_evaluator
+from .posttrain_dist import sync_adapter_cpu, trace
 from .stage1.validation_metrics import PaperValidator
 from .stage2.lora import attach, parameters_by_name, restore
 from .stage3.rewards import VARIANTS
@@ -39,6 +40,8 @@ def validate_config(stage, cfg):
     if cfg["validation_windows"] < 2 or not 0 < cfg["learning_rate"] < 1 or cfg["gradient_clip"] <= 0:
         raise ValueError("Need at least two validation windows, positive learning rate and gradient clip")
     if stage == 3:
+        if type(cfg.get("cpu_sync", False)) is not bool:
+            raise ValueError("cpu_sync must be a boolean")
         if (cfg["batch_size"] != 1 or type(cfg["group_size"]) is not int or cfg["group_size"] < 2
                 or type(cfg["updates_per_group"]) is not int or cfg["updates_per_group"] < 1
                 or cfg["variant"] not in VARIANTS or not 0 < cfg["clip"] < 1
@@ -148,7 +151,13 @@ def _run(cfg, step_fn, source, output, resume, device, rank, world):
     optimizer = torch.optim.AdamW(params, lr=cfg["learning_rate"], weight_decay=cfg.get("weight_decay", 0.))
     if resume:
         optimizer.load_state_dict(torch.load(resume / "optimizer.pt", map_location="cpu", weights_only=True))
-    policy = DistributedDataParallel(model, broadcast_buffers=False) if world > 1 else model
+    cpu_sync = world > 1 and cfg.get("cpu_sync", False)
+    policy = model
+    if cpu_sync:
+        trace("broadcast initial LoRA weights via Gloo")
+        sync_adapter_cpu(params, gradients=False)
+    elif world > 1:
+        policy = DistributedDataParallel(model, broadcast_buffers=False)
     codecs, payload = load_codecs(codec_path(source), base["config"]["dataset"], base["support_sha256"], device)
     if payload["manifest_sha256"] != base["manifest_sha256"]:
         raise ValueError("VQ manifest mismatch")
@@ -159,44 +168,63 @@ def _run(cfg, step_fn, source, output, resume, device, rank, world):
         write_json(output / "config.json", {"parent": str(source), **cfg})
         print(f"Stage {stage} {mode}, parent {source}, trainable {sum(p.numel() for p in params):,}", flush=True)
     if world > 1:
+        trace("waiting for dataset setup on all ranks")
         dist.barrier()
     swan = init_swanlab(cfg, output) if rank == 0 else None
     try:
         if not resume and rank == 0:
+            trace("initial validation")
             baseline, _ = validator(model, codecs, builder, cfg["seed"], modes=[mode])
             record(output, swan, 0, "val", baseline)
         if world > 1:
+            trace("waiting for initial validation barrier")
             dist.barrier()
         while step < cfg["max_steps"]:
+            trace(f"step={step + 1} loading batch")
             seed = cfg["seed"] + step * world + rank
             seed_everything(seed)
             size = cfg["batch_size"]
             batch = _batch(train, size, (step * world + rank) * size, cfg["seed"], device)
-            for loss, stats in step_fn(policy, model, layers, batch, builder, codecs, validator.geometry, cfg, seed):
+            updates = step_fn(policy, model, layers, batch, builder, codecs, validator.geometry, cfg, seed)
+            for update, (loss, stats) in enumerate(updates, 1):
+                label = f"step={step + 1} update={update}"
                 if not torch.isfinite(loss):
                     raise FloatingPointError("Non-finite post-training loss")
                 optimizer.zero_grad(set_to_none=True)
+                trace(f"{label} backward" + (" + DDP sync" if policy is not model else ""))
                 loss.backward()
+                if cpu_sync:
+                    trace(f"{label} Gloo gradient sync")
+                    sync_adapter_cpu(params, gradients=True)
+                trace(f"{label} clipping and optimizer")
                 grad = torch.nn.utils.clip_grad_norm_(params, cfg["gradient_clip"], error_if_nonfinite=True)
                 optimizer.step()
+                trace(f"{label} optimizer complete")
             step += 1
             if step == 1 or step % cfg["log_every"] == 0 or step == cfg["max_steps"]:
                 stats.update(loss=loss.detach(), grad_norm=grad)
                 values = torch.stack(list(stats.values()))
                 if world > 1:
+                    trace(f"step={step} metric sync")
+                    if cpu_sync:
+                        values = values.cpu()
                     dist.all_reduce(values)
                 if rank == 0:
                     metrics = dict(zip(stats, (values / world).tolist()))
                     record(output, swan, step, "train", metrics)
             if step % cfg["validate_every"] == 0 or step == cfg["max_steps"]:
                 if rank == 0:
+                    trace(f"step={step} validation")
                     tasks, scores = validator(model, codecs, builder, cfg["seed"], modes=[mode])
                     score = scores[TASK_OF_MODE[mode]]
+                    trace(f"step={step} saving checkpoint")
                     save(output, source, base, cfg, layers, optimizer, step, world, tasks, score, best)
                     best = min(best, score)
                     record(output, swan, step, "val", tasks)
                 if world > 1:
+                    trace(f"step={step} waiting for validation barrier")
                     dist.barrier()
+        trace("training complete")
     finally:
         finish_swanlab(swan)
 
@@ -229,9 +257,12 @@ def launch(stage, step_fn):
     parser.add_argument("--workers", type=int, default=1, help="Local ranks when launching without torchrun")
     if stage == 3:
         parser.add_argument("--variant", choices=VARIANTS)
+        parser.add_argument("--validation-windows", type=int, help="Validation subset size (at least 2)")
+        parser.add_argument("--cpu-sync", action="store_true", default=None,
+                            help="Keep model computation on GPU, synchronize LoRA gradients via CPU Gloo")
     args = parser.parse_args()
     cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
-    for k in ("mode", "max_steps", "dtype", "variant"):
+    for k in ("mode", "max_steps", "dtype", "variant", "validation_windows", "cpu_sync"):
         if getattr(args, k, None) is not None:
             cfg[k] = getattr(args, k)
     validate_config(stage, cfg)
@@ -262,7 +293,9 @@ def _worker(rank, world, url, cfg, step_fn, source, output, resume):
         device = torch.device("cuda", int(os.getenv("LOCAL_RANK", rank)) if url == "env://" else rank)
         torch.cuda.set_device(device)
     if world > 1:
-        backend = "nccl" if device.type == "cuda" and dist.is_nccl_available() else "gloo"
+        nccl = device.type == "cuda" and not cfg.get("cpu_sync", False) and dist.is_nccl_available()
+        backend = "nccl" if nccl else "gloo"
+        trace(f"initializing {backend} world={world} device={device}")
         dist.init_process_group(backend, init_method=url, rank=rank, world_size=world, timeout=timedelta(hours=2))
     try:
         _run(cfg, step_fn, source, output, resume, device, rank, world)

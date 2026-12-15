@@ -65,6 +65,7 @@ def main():
     p.add_argument("--mode", choices=MODES, default="101")
     p.add_argument("--variant", choices=(*VARIANTS, "all"), default="fine")
     p.add_argument("--workers", type=int, default=1, help="Post-training processes, one GPU per rank")
+    p.add_argument("--cpu-sync", action="store_true", help="Use CPU Gloo synchronization for Stage 3 only")
     p.add_argument("--stage2-config", default="config/stage2.yaml")
     p.add_argument("--stage3-config", default="config/stage3.yaml")
     p.add_argument("--dry-run", action="store_true")
@@ -72,6 +73,8 @@ def main():
     if args.workers < 1:
         p.error("workers must be positive")
     stages = ROUTES[args.route]
+    if args.cpu_sync and 3 not in stages:
+        p.error("--cpu-sync requires a route with Stage 3")
 
     def run(*command):
         cmd = [sys.executable, "-m", *map(str, command)]
@@ -110,7 +113,8 @@ def main():
         variants = VARIANTS if args.variant == "all" else (args.variant,)
         for variant in variants:
             run("tokenar_hoi.token_ar.stage3.train", "--workers", args.workers, "--source", source, "--mode", args.mode,
-                "--config", args.stage3_config, "--variant", variant, "--output", root / "stage3" / variant)
+                "--config", args.stage3_config, "--variant", variant, "--output", root / "stage3" / variant,
+                *(["--cpu-sync"] if args.cpu_sync else []))
         if not args.dry_run:
             compare(root / "stage3", variants)
 

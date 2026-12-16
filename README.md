@@ -192,6 +192,9 @@ R-Precision and Matching Score use L2-normalized text and motion embeddings. FID
 
 ## Evaluation
 
+For the two-stage OMOMO diffusion baseline on the corrected split, see
+[OMOMO training and object-to-human evaluation](baselines/omomo_correct/README.md).
+
 ```bash
 conda activate tokenar
 python -m tokenar_hoi.token_ar.vae.evaluate \

@@ -1,0 +1,132 @@
+diff --git a/manip/model/transformer_fullbody_cond_diffusion_model.py b/manip/model/transformer_fullbody_cond_diffusion_model.py
+index 0da1c11..a5e2e19 100644
+--- a/manip/model/transformer_fullbody_cond_diffusion_model.py
++++ b/manip/model/transformer_fullbody_cond_diffusion_model.py
+@@ -3,17 +3,13 @@ import math
+ 
+ from tqdm.auto import tqdm
+ 
+-from einops import rearrange, reduce
+-from einops.layers.torch import Rearrange
+-
+ from inspect import isfunction
+ 
+ import torch
+ from torch import nn, Tensor
+ import torch.nn.functional as F
+-import pytorch3d.transforms as transforms 
+ 
+-from manip.model.transformer_module import Decoder 
++from .transformer_module import Decoder
+ 
+  
+ def exists(x):
+@@ -74,8 +70,8 @@ class LearnedSinusoidalPosEmb(nn.Module):
+         self.weights = nn.Parameter(torch.randn(half_dim))
+ 
+     def forward(self, x):
+-        x = rearrange(x, 'b -> b 1')
+-        freqs = x * rearrange(self.weights, 'd -> 1 d') * 2 * math.pi
++        x = x[:, None]
++        freqs = x * self.weights[None, :] * 2 * math.pi
+         fouriered = torch.cat((freqs.sin(), freqs.cos()), dim = -1)
+         fouriered = torch.cat((x, fouriered), dim = -1)
+         return fouriered
+@@ -355,7 +351,7 @@ class CondGaussianDiffusion(nn.Module):
+         else:
+             loss = self.loss_fn(model_out, target, reduction = 'none') # BS X T X D 
+ 
+-        loss = reduce(loss, 'b ... -> b (...)', 'mean') # BS X (T*D)
++        loss = loss.flatten(1) # BS X (T*D)
+ 
+         loss = loss * extract(self.p2_loss_weight, t, loss.shape)
+         
+diff --git a/manip/model/transformer_hand_foot_manip_cond_diffusion_model.py b/manip/model/transformer_hand_foot_manip_cond_diffusion_model.py
+index 7c4d1ee..2965238 100644
+--- a/manip/model/transformer_hand_foot_manip_cond_diffusion_model.py
++++ b/manip/model/transformer_hand_foot_manip_cond_diffusion_model.py
+@@ -3,17 +3,13 @@ import math
+ 
+ from tqdm.auto import tqdm
+ 
+-from einops import rearrange, reduce
+-from einops.layers.torch import Rearrange
+-
+ from inspect import isfunction
+ 
+ import torch
+ from torch import nn, Tensor
+ import torch.nn.functional as F
+-import pytorch3d.transforms as transforms 
+ 
+-from manip.model.transformer_module import Decoder 
++from .transformer_module import Decoder
+ 
+ def exists(x):
+     return x is not None
+@@ -73,13 +69,15 @@ class LearnedSinusoidalPosEmb(nn.Module):
+         self.weights = nn.Parameter(torch.randn(half_dim))
+ 
+     def forward(self, x):
+-        x = rearrange(x, 'b -> b 1')
+-        freqs = x * rearrange(self.weights, 'd -> 1 d') * 2 * math.pi
++        x = x[:, None]
++        freqs = x * self.weights[None, :] * 2 * math.pi
+         fouriered = torch.cat((freqs.sin(), freqs.cos()), dim = -1)
+         fouriered = torch.cat((x, fouriered), dim = -1)
+         return fouriered
+         
+ class TransformerDiffusionModel(nn.Module):
++    train_bps = False
++
+     def __init__(
+         self,
+         d_input_feats,
+@@ -151,7 +149,9 @@ class TransformerDiffusionModel(nn.Module):
+         pos_vec = torch.arange(num_steps)+1 # timesteps
+         pos_vec = pos_vec[None, None, :].to(src.device).repeat(bs, 1, 1) # BS X 1 X timesteps
+ 
+-        data_input = src.transpose(1, 2).detach() # BS X D X T 
++        data_input = src.transpose(1, 2)  # Keep gradients to the BPS encoder for corrected training.
++        if not self.train_bps:
++            data_input = data_input.detach()
+         feat_pred, _ = self.motion_transformer(data_input, padding_mask, pos_vec, obj_embedding=noise_t_embed)
+ 
+         output = self.linear_out(feat_pred[:, 1:]) # BS X T X D
+@@ -369,7 +369,7 @@ class CondGaussianDiffusion(nn.Module):
+         else:
+             loss = self.loss_fn(model_out, target, reduction = 'none') # BS X T X D 
+ 
+-        loss = reduce(loss, 'b ... -> b (...)', 'mean') # BS X (T*D)
++        loss = loss.flatten(1) # BS X (T*D)
+ 
+         loss = loss * extract(self.p2_loss_weight, t, loss.shape)
+         
+@@ -392,4 +392,3 @@ class CondGaussianDiffusion(nn.Module):
+         curr_loss = self.p_losses(x_start, x_cond, t, padding_mask=padding_mask)
+ 
+         return curr_loss
+-        
+\ No newline at end of file
+diff --git a/manip/model/transformer_module.py b/manip/model/transformer_module.py
+index 36cb180..fffd104 100644
+--- a/manip/model/transformer_module.py
++++ b/manip/model/transformer_module.py
+@@ -143,6 +143,8 @@ class DecoderLayer(nn.Module):
+ 
+ 
+ class Decoder(nn.Module):
++    mask_keys = False
++
+     def __init__(
+             self,
+             d_feats, d_model,
+@@ -181,7 +183,7 @@ class Decoder(nn.Module):
+         
+         # Time mask is same for all blocks, while padding mask differ according to the position of block
+         if self.use_full_attention:
+-            time_mask = None
++            time_mask = ~padding_mask[:, None, :] if self.mask_keys else None
+         else:
+             time_mask = get_subsequent_mask(decoder_pos_vec) 
+         # BS X T X T (Prev steps are 0, later 1)

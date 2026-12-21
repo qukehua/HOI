@@ -1,11 +1,10 @@
-"""Experiment D. Continuous poses and moving mesh features for observed objects."""
+"""D4. One direct Qwen input per observed object frame."""
 from functools import lru_cache
 
 import numpy as np
 from scipy.spatial import cKDTree
 import torch
 from torch import nn
-from torch.nn import functional as F
 
 from ...geometry import rotation6d_to_matrix
 from ...mesh_geometry import BPS_COUNT, basis_points, load_mesh_asset
@@ -49,19 +48,14 @@ def object_condition(view, modes):
 
 
 class ObjectMotionEncoder(nn.Module):
-    """One additive residual at each existing object code position, including the last partial bin."""
-    def __init__(self, hidden, stride, width=256):
+    """Encode the observed trajectory at full frame rate, independently of VQ embeddings."""
+    def __init__(self, hidden, width=256):
         super().__init__()
-        self.stride = stride
-        self.enabled = True
         self.pose = nn.Sequential(nn.Linear(12, width), nn.GELU())
         self.surface = nn.Sequential(nn.Linear(3 * BPS_COUNT, width), nn.GELU())
-        self.temporal = nn.Conv1d(2 * width, width, stride, stride=stride)
-        self.context = nn.Conv1d(width, width, 3, padding=1)
+        self.temporal = nn.Conv1d(2 * width, width, kernel_size=3, padding=1)
         self.norm = nn.LayerNorm(width)
         self.out = nn.Linear(width, hidden, bias=False)
-        # Installing D on a pretrained model must not perturb its first predictions.
-        nn.init.zeros_(self.out.weight)
 
     def forward(self, features, lengths):
         features = features.to(self.pose[0].weight.dtype)
@@ -69,8 +63,5 @@ class ObjectMotionEncoder(nn.Module):
         features = features.masked_fill(~valid[..., None], 0)
         x = torch.cat((self.pose(features[..., :12]), self.surface(features[..., 12:])), -1)
         x = x.masked_fill(~valid[..., None], 0).transpose(1, 2)
-        x = self.temporal(F.pad(x, (0, -x.shape[2] % self.stride)))
-        keep = valid[:, ::self.stride]
-        x = x.masked_fill(~keep[:, None], 0)
-        x = x + self.context(F.gelu(x))
-        return self.out(self.norm(x.transpose(1, 2)))[keep]
+        frames = self.temporal(x).transpose(1, 2)[valid]
+        return self.out(self.norm(frames))

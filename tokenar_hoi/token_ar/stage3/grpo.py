@@ -29,7 +29,7 @@ def rollout(model, codecs, builder, batch, geometry, layers, cfg, seed):
     trace("building rollout prompt")
     text = condition_text(mode, batch["text"][0], cfg["text_dropout"])
     prefix, order, _, view, anchor, n = generation_prompt(codecs, builder, batch, mode, text)
-    condition = object_condition(view, [mode]) if builder.dynamic_object else None
+    condition = object_condition(view, [mode])
     temp = cfg["temperature"]
     # Full local softmax: truncated top-k would change the support of importance ratios.
     trace(f"sampling group={group} frames={n} prefix={len(prefix)} tokens={len(order)}")

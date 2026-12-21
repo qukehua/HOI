@@ -5,6 +5,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .. import MODES
 from .sequence import Vocabulary
 from .object_condition import ObjectMotionEncoder
 
@@ -22,7 +23,7 @@ class TokenHOI(nn.Module):
                                       nn.Linear(512, hidden))
         self.geometry_positions = nn.Parameter(torch.randn(vocab.geometry_tokens, hidden) * .02)
         self.gradient_checkpointing = False
-        self.object_encoder = None
+        self.object_encoder = ObjectMotionEncoder(hidden)
 
     def configure_training(self, scope="full", last_layers=4, gradient_checkpointing=True):
         if scope not in ("full", "last_layers", "frozen"):
@@ -55,28 +56,29 @@ class TokenHOI(nn.Module):
             geometry = self.geometry(points.to(self.geometry[0].weight.dtype)) + self.geometry_positions
             result = result.clone()
             result[geometry_mask] = geometry.to(result.dtype).reshape(-1, result.shape[-1])
-            if self.object_encoder is not None and self.object_encoder.enabled:
-                # Only observed prefix codes. Object targets in 011 and 111 must never get GT features.
-                start = self.vocab.token(self.vocab.offset("object"))
-                slots = (input_ids >= start) & (input_ids < start + self.vocab.codebook_size)
-                slots &= (input_ids == self.vocab.token(self.vocab.target)).cumsum(1) == 0
-                if condition is None:
-                    if slots.any():
-                        raise ValueError("Missing continuous object condition for 101")
-                    if self.training:
-                        # Mixed-task DDP ranks may have no 101 examples in this minibatch.
-                        zero = sum(p.reshape(-1)[0] * 0 for p in self.object_encoder.parameters())
-                        result = result + zero.to(result.dtype)
-                else:
-                    features, lengths = condition
-                    stride = self.object_encoder.stride
-                    counts = (lengths + stride - 1) // stride
-                    if not torch.equal(slots.sum(1), counts.expand(len(input_ids))):
-                        raise ValueError("Continuous condition does not match object prefix length")
-                    delta = self.object_encoder(features, lengths)
-                    if len(features) == 1 and len(input_ids) > 1:
-                        delta = delta.repeat(len(input_ids), 1)
-                    result[slots] = result[slots] + delta.to(result.dtype)
+            # Frame slots are distinct from discrete codes. Only 101 may carry them.
+            slots = input_ids == self.vocab.token(self.vocab.object_frame)
+            observed = (input_ids == self.vocab.token(self.vocab.mode_start + MODES.index("101"))).any(1)
+            if condition is None:
+                if (slots.any(1) | observed).any():
+                    raise ValueError("Missing continuous object condition for 101")
+                if self.training:
+                    # DDP ranks without 101 samples still participate in gradient reduction.
+                    zero = sum(p.reshape(-1)[0] * 0 for p in self.object_encoder.parameters())
+                    result = result + zero.to(result.dtype)
+            else:
+                features, lengths = condition
+                prefix = (input_ids == self.vocab.token(self.vocab.target)).cumsum(1) == 0
+                counts = lengths.expand(len(input_ids))
+                invalid = (slots & ~prefix).any(1) | (observed != (counts > 0)) | (slots.sum(1) != counts)
+                if invalid.any():
+                    raise ValueError("Expected one prefix slot per observed object frame in 101 only")
+                frames = self.object_encoder(features, lengths)
+                if len(features) == 1 and len(input_ids) > 1:
+                    frames = frames.repeat(len(input_ids), 1)
+                result[slots] = frames.to(result.dtype)
+        elif condition is not None:
+            raise ValueError("Continuous object frames require the full geometry prefix")
         return result
 
     def forward(self, input_ids=None, attention_mask=None, object_bps=None, labels=None, *, generation=None,
@@ -178,7 +180,4 @@ def build_model(config, codec_config, backbone_config=None, pretrained=True):
                        config.get("geometry_tokens", 8))
     if config.get("max_sequence_tokens", 1024) > backbone.config.max_position_embeddings:
         raise ValueError("Requested context exceeds backbone context")
-    model = TokenHOI(backbone, vocab)
-    if config.get("dynamic_object", False):
-        model.object_encoder = ObjectMotionEncoder(backbone.config.hidden_size, codec_config.stride)
-    return model, tokenizer
+    return TokenHOI(backbone, vocab), tokenizer

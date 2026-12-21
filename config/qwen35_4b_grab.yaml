@@ -6,7 +6,7 @@ seed: 42
 cpu_threads: 4
 window: 120
 stride: 60
-output: runs/token_ar/grab/qwen35_4b_tasks3_dynamic_bps
+output: runs/token_ar/grab/qwen35_4b_tasks3_d4
 # VQ vae12.1 best.pt. A changed codebook cannot resume an old AR run.
 codecs: runs/token_ar/grab/vae12.1/best.pt
 # Local snapshot of Qwen/Qwen3.5-4B-Base @ 1001bb4d826a52d1f399e183466143f4da7b741b
@@ -22,7 +22,7 @@ learning_rate: 2.0e-05
 weight_decay: 0.01
 gradient_clip: 1.0
 geometry_tokens: 8
-dynamic_object: true
+object_input: d4_frame_tokens_v1
 max_text_tokens: 128
 max_sequence_tokens: 512
 # 111 text-to-HOI, 101 object-to-human, 011 human-to-object.
@@ -46,5 +46,5 @@ attention_backend: sdpa
 sync_each_batch: true
 use_swanlab: true
 swanlab_project: HOI
-swanlab_run_name: grab_qwen35_4b_tasks3_dynamic_bps
+swanlab_run_name: grab_qwen35_4b_tasks3_d4
 swanlab_mode: online

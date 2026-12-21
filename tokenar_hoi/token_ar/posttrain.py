@@ -94,8 +94,7 @@ def save(output, parent, base, cfg, layers, optimizer, step, world, tasks, score
                                       "manifest_sha256", "support_sha256", "codec_sha256")}
     metadata.update(stage=cfg["stage"], mode=cfg["mode"], lora=cfg["lora"], posttrain=cfg,
                     hand_lock=LOCK_METHOD if cfg["mode"] == "101" else None,
-                    dynamic_object=("object_encoder" in layers or
-                                    base.get("dynamic_object", base["config"].get("dynamic_object", False))),
+                    object_input=base["config"]["object_input"],
                     adapter_object_encoder="object_encoder" in layers,
                     step=step, num_processes=world, parent=Path(os.path.relpath(parent, dest)).as_posix(),
                     parent_sha256=digest_file(parent / "metadata.json"), adapter_sha256=digest_file(dest / "adapter.pt"),
@@ -149,14 +148,9 @@ def _run(cfg, step_fn, source, output, resume, device, rank, world):
     seed_everything(cfg["seed"])
     torch.set_num_threads(cfg.get("cpu_threads", 4))
     model, builder, _ = load_run(source, device, cfg["dtype"])
-    # SFT trains D plus LoRA. RL freezes a learned D, or installs a zero residual
-    # on legacy parents so disabling the new branches recovers the reference.
-    train_encoder = mode == "101" and (stage == 2 or model.object_encoder is None)
-    if resume:
-        train_encoder = old.get("adapter_object_encoder", False)
-    stride = base["codec_config"]["stride"] if train_encoder else None
-    layers = attach(model, **cfg["lora"], object_stride=stride)
-    builder.dynamic_object = model.object_encoder is not None
+    # The frame encoder is part of Stage 1. Only 101 SFT continues updating it.
+    train_encoder = mode == "101" and stage == 2
+    layers = attach(model, **cfg["lora"], train_encoder=train_encoder)
     if resume:
         restore(layers, torch.load(resume / "adapter.pt", map_location="cpu", weights_only=True))
     if stage == 2 and cfg.get("gradient_checkpointing", False):
@@ -180,11 +174,11 @@ def _run(cfg, step_fn, source, output, resume, device, rank, world):
     if rank == 0:
         output.mkdir(parents=True, exist_ok=True)
         write_json(output / "config.json", {"parent": str(source), **cfg,
-                                           "dynamic_object": builder.dynamic_object,
+                                           "object_input": base["config"]["object_input"],
                                            "adapter_object_encoder": train_encoder})
         print(f"Stage {stage} {mode}, parent {source}, trainable {sum(p.numel() for p in params):,}", flush=True)
         if mode == "101":
-            print(f"Hand lock {LOCK_METHOD}, dynamic object encoder={builder.dynamic_object}, "
+            print(f"Hand lock {LOCK_METHOD}, object input={base['config']['object_input']}, "
                   f"train encoder={train_encoder}", flush=True)
     if world > 1:
         trace("waiting for dataset setup on all ranks")

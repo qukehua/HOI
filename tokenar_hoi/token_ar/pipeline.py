@@ -60,7 +60,9 @@ def main():
     p.add_argument("--route", choices=ROUTES, required=True)
     p.add_argument("--dataset", choices=("omomo", "behave", "grab"), default="omomo")
     p.add_argument("--size", choices=("4b", "9b"), default="4b")
-    p.add_argument("--source", type=Path, help="Existing Stage 1 run/checkpoint or Stage 2 for route 123")
+    start_from = p.add_mutually_exclusive_group()
+    start_from.add_argument("--source", type=Path, help="D4 Stage 1 run/checkpoint or D4 Stage 2 for route 123")
+    start_from.add_argument("--codecs", type=Path, help="Use this VQ checkpoint when training a fresh D4 backbone")
     p.add_argument("--output", type=Path, help="New post-training root")
     p.add_argument("--mode", choices=MODES, default="101")
     p.add_argument("--variant", choices=(*VARIANTS, "all"), default="fine")
@@ -98,12 +100,15 @@ def main():
         source = default_root = Path(config["output"])
         if (source / "best.json").exists():
             p.error(f"Stage 1 already exists. Pass --source {source} to select it explicitly")
-        if not Path(config["codecs"]).is_file():
+        if args.codecs is not None and not args.codecs.is_file():
+            p.error(f"VQ checkpoint does not exist: {args.codecs}")
+        if args.codecs is None and not Path(config["codecs"]).is_file():
             run("tokenar_hoi.token_ar.vae.train", "--config", f"config/vq_{args.dataset}.yaml")
         if not Path(config["motion_text_evaluator"]).is_file():
             run("tokenar_hoi.token_ar.train_evaluator", "--config", f"config/evaluator_{args.dataset}.yaml")
         run("accelerate.commands.launch", "--config_file", "config/accelerate_qwen35_4gpu.yaml",
-            "--module", "tokenar_hoi.token_ar.stage1.train", "--config", config_file)
+            "--module", "tokenar_hoi.token_ar.stage1.train", "--config", config_file,
+            *(["--codecs", args.codecs] if args.codecs else []))
     root = args.output or default_root / f"route{args.route}_{args.mode}"
     if 2 in stages:
         run("tokenar_hoi.token_ar.stage2.train", "--workers", args.workers, "--source", source, "--mode", args.mode,

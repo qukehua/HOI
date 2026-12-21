@@ -67,7 +67,7 @@ class HandLockTest(unittest.TestCase):
         batch = dict(valid_frames=torch.ones(1, 4, dtype=torch.bool),
                      object=self.obj[None], gender=self.gender, object_mesh_path=["synthetic"],
                      object_mesh_scale=[1.], object_bps=torch.zeros(1, 1024, 3))
-        model, codecs, builder = Mock(spec=["generate_codes"]), Mock(), Mock(dynamic_object=False)
+        model, codecs, builder = Mock(spec=["generate_codes"]), Mock(), Mock()
         model.generate_codes.return_value = {"human": [0, 1], "contact": [2, 3]}
         codecs.config.dataset = "omomo"
         codecs.models = {"human": Mock(), "contact": Mock()}
@@ -75,6 +75,7 @@ class HandLockTest(unittest.TestCase):
         codecs.models["contact"].decode.return_value = torch.zeros(4, 1)
         prompt = ([], [], {"object": [1, 1]}, batch, None, 4)
         with patch("tokenar_hoi.token_ar.sample.generation_prompt", return_value=prompt), \
+             patch("tokenar_hoi.token_ar.stage1.object_condition.load_mesh_asset", return_value=(self.mesh, None)), \
              patch("tokenar_hoi.token_ar.hand_lock.load_mesh_asset", return_value=(self.mesh, None)):
             with self.assertRaisesRegex(ValueError, "body geometry"):
                 complete(model, codecs, builder, batch, "101")

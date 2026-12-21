@@ -4,7 +4,7 @@ from pathlib import Path
 
 import torch
 
-from . import ARCHITECTURE
+from . import ARCHITECTURE, OBJECT_INPUT
 from .body import digest_file
 from .vae.codecs import CodecConfig
 from .stage1.model import build_model
@@ -18,6 +18,8 @@ def read_metadata(path):
     saved = json.loads((path / "metadata.json").read_text(encoding="utf-8"))
     if saved.get("architecture") != ARCHITECTURE:
         raise ValueError("Diffusion checkpoints are not interchangeable with token_ar")
+    if saved.get("config", {}).get("object_input") != OBJECT_INPUT:
+        raise ValueError("Incompatible HOI checkpoint. D4 requires a new Stage 1 with per-frame object tokens.")
     return saved
 
 
@@ -49,10 +51,8 @@ def load_run(path, device="cpu", dtype="float32"):
         if digest_file(path / "adapter.pt") != saved["adapter_sha256"]:
             raise ValueError("Changed LoRA adapter")
         model, builder, _ = load_run(parent_path(path, saved), device, dtype)
-        stride = saved["codec_config"]["stride"] if saved.get("adapter_object_encoder") else None
-        layers = attach(model, **saved["lora"], object_stride=stride)
+        layers = attach(model, **saved["lora"], train_encoder=saved["adapter_object_encoder"])
         restore(layers, torch.load(path / "adapter.pt", weights_only=True, map_location="cpu"))
-        builder.dynamic_object = model.object_encoder is not None
         return model.eval().requires_grad_(False), builder, saved
     if digest_file(path / "codecs.pt") != saved["codec_sha256"]:
         raise ValueError("Checkpoint VQ codebook changed")
@@ -72,5 +72,5 @@ def load_run(path, device="cpu", dtype="float32"):
     model.to(device=device, dtype=getattr(torch, dtype)).eval()
     builder = SequenceBuilder(tokenizer, model.vocab, saved["config"].get("max_text_tokens", 128),
                               saved["config"].get("max_sequence_tokens", 1024),
-                              dynamic_object=model.object_encoder is not None)
+                              stride=saved["codec_config"]["stride"])
     return model, builder, saved

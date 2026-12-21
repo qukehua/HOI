@@ -272,7 +272,8 @@ def benchmark(checkpoint, output, *, modes=None, split="val", seed=42, temperatu
         summary["motion_text"] = figure
         summary["motion_text_evaluator"] = str(motion_text_evaluator)
     summary["tasks"] = build_task_summary(aggregated, figure)
-    summary["dynamic_object"] = builder.dynamic_object
+    summary["object_input"] = config["object_input"]
+    summary["dynamic_object"] = "101" in modes
     if "101" in modes:
         summary["hand_lock"] = dict(threshold_m=LOCK_METRES, method=LOCK_METHOD, counts={})
         for key, rows in reports.items():

@@ -1,5 +1,6 @@
 """Small CPU regressions, independent of datasets and Qwen weights."""
 from datetime import timedelta
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -12,6 +13,8 @@ import torch.distributed as dist
 from torch import nn
 
 from ..mesh_geometry import basis_points
+from . import ARCHITECTURE, OBJECT_INPUT
+from .checkpoint import read_metadata
 from .posttrain_dist import sync_adapter_cpu
 from .stage1.model import TokenHOI
 from .stage1.object_condition import _dynamic_features, _surface, object_condition
@@ -67,6 +70,19 @@ class TestPostTraining(unittest.TestCase):
         torch.manual_seed(42)
         self.model = TokenHOI(TinyBackbone(), Vocabulary(8, 7, 1))
 
+    def test_d4_rejects_legacy_and_residual_checkpoints(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "COMPLETE").touch()
+            for cfg in ({}, {"dynamic_object": True}, {"object_input": OBJECT_INPUT}):
+                data = {"architecture": ARCHITECTURE, "config": cfg}
+                (root / "metadata.json").write_text(json.dumps(data), encoding="utf-8")
+                if "object_input" in cfg:
+                    self.assertEqual(read_metadata(root), data)
+                else:
+                    with self.assertRaisesRegex(ValueError, "D4"):
+                        read_metadata(root)
+
     def test_dynamic_geometry_only_for_observed_frames(self):
         vertices = np.array([[0., 0., 0.], [.4, 0., .1], [.1, .3, -.2]])
         obj = torch.full((3, 3, 9), float("nan"))
@@ -93,32 +109,61 @@ class TestPostTraining(unittest.TestCase):
             np.testing.assert_allclose(features[0, i, 12:].reshape(-1, 3),
                                        world[nearest] - anchors, atol=1e-6)
 
-    def test_dynamic_encoder_warm_start_mask_and_replay(self):
+    def test_frame_tokens_are_inputs_only_and_fit_context(self):
         v = self.model.vocab
-        code = v.offset("object")
-        ids = v.token(torch.tensor([[v.geometry, code, code+1, v.target, code],
-                                    [v.geometry, v.missing, v.missing, v.target, code]]))
-        bps = torch.randn(2, 1024, 3)
-        old = self.model.embeddings(ids, bps).detach()
-        layers = attach(self.model, 2, 4, ["q_proj"], object_stride=2)
-        cond = (torch.randn(2, 4, 3084), torch.tensor([3, 0]))
-        first = self.model.embeddings(ids, bps, cond)
-        self.assertTrue(torch.equal(first, old))
-        first.sum().backward()
-        out = parameters_by_name(layers)["object_encoder.out.weight"]
-        self.assertGreater(out.grad.abs().sum(), 0)
-        with torch.no_grad():
-            out.normal_(std=.01)
-        updated = self.model.embeddings(ids, bps, cond)
-        self.assertEqual((updated != old).any(-1).tolist(),
-                         [[False, True, True, False, False], [False]*5])
+        builder = SequenceBuilder(SimpleNamespace(encode=lambda *a, **k: [0]*128), v,
+                                  max_sequence_tokens=512, stride=2)
+        codes = {k: [0]*60 for k in ("human", "object", "contact")}
+        for mode in ("101", "111", "011"):
+            args = (codes, mode, "move", 120, 30, "male", "omomo")
+            example, order = builder.example(*args)
+            prompt, _ = builder.example(*args, training=False)
+            prefix = prompt["input_ids"]
+            self.assertEqual(example["input_ids"][:len(prefix)], prefix)
+            self.assertEqual(example["labels"][:len(prefix)], [-100]*len(prefix))
+            self.assertEqual(prefix.count(v.token(v.object_frame)), 120 if mode == "101" else 0)
+            self.assertEqual(len(example["input_ids"]), len(prefix) + len(order) + 1)
+            self.assertLessEqual(len(example["input_ids"]), 512)
+
+    def test_direct_frame_embeddings_gradients_mask_and_replay(self):
+        v = self.model.vocab
+        builder = SequenceBuilder(SimpleNamespace(encode=lambda *a, **k: [0]), v, stride=2)
+        codes = {k: [0, 1] for k in ("human", "object", "contact")}
+        examples = [builder.example(codes, m, "", 3, 30, "male", "omomo")[0]
+                    for m in ("101", "011", "111")]
+        batch = builder.collate(examples)
+        ids = batch["input_ids"]
+        code, frame = v.token(v.offset("object")), v.token(v.object_frame)
+        j = ids[0].tolist().index(code)
+        self.assertEqual(ids[0, j:j+5].tolist(), [code, frame, frame, code+1, frame])
+        bps = torch.randn(3, 1024, 3)
+        cond = (torch.randn(3, 4, 3084), torch.tensor([3, 0, 0]))
+        with self.assertRaisesRegex(ValueError, "Missing continuous"):
+            self.model.embeddings(ids, bps)
+        with self.assertRaisesRegex(ValueError, "prefix slot"):
+            self.model.embeddings(ids, bps, (cond[0], torch.tensor([2, 0, 0])))
+        first = self.model.embeddings(ids, bps, cond).detach()
+        encoder = self.model.object_encoder
+        torch.testing.assert_close(first[ids == frame], encoder(*cond))
+        discrete = self.model.motion_embeddings.weight[v.offset("object")]
+        torch.testing.assert_close(first[ids == code], discrete.expand_as(first[ids == code]))
         cond[0][:, 3] = float("nan")
-        torch.testing.assert_close(self.model.embeddings(ids, bps, cond), updated)
-        with reference_policy(layers):
-            torch.testing.assert_close(self.model.embeddings(ids, bps, cond), old)
+        torch.testing.assert_close(self.model.embeddings(ids, bps, cond), first)
+        changed = self.model.embeddings(ids, bps, (cond[0]*2, cond[1]))
+        self.assertTrue(torch.equal((first != changed).any(-1), ids == frame))
+        self.model(**batch, object_bps=bps, condition=cond)["loss"].backward()
+        for layer in (encoder.surface[0], encoder.pose[0], encoder.out, self.model.backbone.q_proj):
+            self.assertGreater(layer.weight.grad.abs().sum(), 0)
+        sft = attach(self.model, 2, 4, ["q_proj"], train_encoder=True)
+        self.assertIs(sft["object_encoder"], encoder)
+        self.assertIn("object_encoder.out.weight", parameters_by_name(sft))
+        rl = attach(self.model, 2, 4, ["q_proj"])
+        self.assertFalse(any(p.requires_grad for p in encoder.parameters()))
+        with reference_policy(rl):
+            torch.testing.assert_close(self.model.embeddings(ids, bps, cond), first)
         single = tuple(t[:1] for t in cond)
         order = SequenceBuilder.order("101", 2)
-        prefix = ids[0, :4]
+        prefix = ids[0, :ids[0].tolist().index(v.token(v.target))+1]
         codes, sampled = self.model.generate_group(prefix.tolist(), order, bps[:1], 42, .85, 0, 3, single)
         actions = torch.stack([codes[k] for k in dict.fromkeys(order)], -1).flatten(1)
         offsets = torch.tensor([v.offset(k) for k in order])

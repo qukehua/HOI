@@ -28,8 +28,8 @@ class LoRALinear(nn.Module):
         return y + (delta * self.scale).to(y.dtype)
 
 
-def attach(model, rank, alpha, targets, *, object_stride=None):
-    """Freeze the entire parent, including any Stage 2 adapters and HOI heads."""
+def attach(model, rank, alpha, targets, *, train_encoder=False):
+    """Train new LoRA weights and optionally fine-tune the Stage 1 frame encoder in SFT."""
     if not isinstance(rank, int) or rank < 1 or not math.isfinite(alpha) or alpha <= 0:
         raise ValueError("Invalid LoRA rank/alpha")
     if not isinstance(targets, list) or not targets or len(set(targets)) != len(targets):
@@ -46,9 +46,7 @@ def attach(model, rank, alpha, targets, *, object_stride=None):
         branch = LoRALinear(layer, rank, alpha)
         model.backbone.set_submodule(path, branch)
         layers[path] = branch
-    if object_stride is not None:
-        if model.object_encoder is None:
-            model.object_encoder = ObjectMotionEncoder(model.backbone.config.hidden_size, object_stride)
+    if train_encoder:
         model.object_encoder.to(device=model.motion_head.weight.device, dtype=torch.float32).requires_grad_(True)
         layers["object_encoder"] = model.object_encoder
     return layers
@@ -57,6 +55,8 @@ def attach(model, rank, alpha, targets, *, object_stride=None):
 @contextmanager
 def reference_policy(layers):
     """Temporarily evaluate the frozen parent without copying a second backbone."""
+    if any(not isinstance(layer, LoRALinear) for layer in layers.values()):
+        raise ValueError("RL requires a frozen Stage 1 or Stage 2 frame encoder")
     try:
         for layer in layers.values():
             layer.enabled = False

@@ -10,7 +10,7 @@ from torch.utils.data import DataLoader
 import yaml
 
 from ...runtime import move_batch, write_json
-from .. import ARCHITECTURE, MODALITIES
+from .. import ARCHITECTURE, MODALITIES, OBJECT_INPUT
 from ..body import digest_file
 from ..checkpoint import read_metadata
 from ..vae.codecs import load_codecs
@@ -116,6 +116,8 @@ def run(config, resume=None):
     from accelerate.utils import GradientAccumulationPlugin, set_seed
     if config.get("architecture") != ARCHITECTURE:
         raise ValueError("Use a token_ar training configuration")
+    if config.get("object_input") != OBJECT_INPUT:
+        raise ValueError(f"Use a D4 Stage 1 preset with object_input: {OBJECT_INPUT}")
     modes = require_task_modes(config.get("allowed_modes", list(TASK_MODES)))
     dropout = float(config.get("text_dropout", 0.5))
     if not 0 <= dropout <= 1:
@@ -173,12 +175,11 @@ def run(config, resume=None):
         model, _ = build_model(config, codecs.config, old["backbone_config"])
         tokenizer = AutoTokenizer.from_pretrained(Path(resume) / "tokenizer", local_files_only=True)
     else:
-        config = {"dynamic_object": True, **config}
         model, tokenizer = build_model(config, codecs.config)
     model.configure_training(config.get("train_scope", "full"), config.get("last_layers", 4),
                              config.get("gradient_checkpointing", True))
     builder = SequenceBuilder(tokenizer, model.vocab, config.get("max_text_tokens", 128),
-                              config.get("max_sequence_tokens", 1024), dynamic_object=model.object_encoder is not None)
+                              config.get("max_sequence_tokens", 1024), stride=codecs.config.stride)
     metadata = {"architecture": ARCHITECTURE, "stage": 1, "config": config, "codec_config": asdict(codecs.config),
                 "codec_sha256": digest_file(config["codecs"]), "support_sha256": support_hash,
                 "manifest_sha256": manifest_hash, "backbone_config": model.backbone.config.to_dict(),
@@ -359,11 +360,12 @@ def main():
     parser.add_argument("--config", required=True)
     parser.add_argument("--resume", help="Complete token_ar checkpoint directory")
     parser.add_argument("--backbone")
+    parser.add_argument("--codecs", help="Override the preset's frozen VQ checkpoint")
     parser.add_argument("--output")
     parser.add_argument("--max-steps", type=int)
     args = parser.parse_args()
     config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
-    for key in ("backbone", "output", "max_steps"):
+    for key in ("backbone", "codecs", "output", "max_steps"):
         if getattr(args, key) is not None:
             config[key] = getattr(args, key)
     print(run(config, args.resume))

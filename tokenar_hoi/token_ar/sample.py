@@ -51,7 +51,7 @@ def generation_prompt(codecs, builder, batch, mode, text=None):
 def complete(model, codecs, builder, batch, mode, text=None, seed=42, temperature=1., top_k=50, *,
              geometry=None, lock_stats=None):
     prefix, order, known, view, anchor, n = generation_prompt(codecs, builder, batch, mode, text)
-    condition = object_condition(view, [mode]) if builder.dynamic_object else None
+    condition = object_condition(view, [mode])
     request = (prefix, order, batch["object_bps"], seed, temperature, top_k, condition)
     # Root embeddings stay sharded until FSDP enters forward. A direct generate_codes
     # call sees a 1-D flat shard and F.embedding rejects it.

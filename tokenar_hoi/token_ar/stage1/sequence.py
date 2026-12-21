@@ -23,9 +23,13 @@ class Vocabulary:
     mode_start: int = 9
 
     @property
-    def code_start(self):
-        """Motion codes follow the three task tokens, with no unused mask slots."""
+    def object_frame(self):
+        """Input-only placeholder replaced by one continuous embedding for each observed frame."""
         return self.mode_start + len(MODES)
+
+    @property
+    def code_start(self):
+        return self.object_frame + 1
 
     @property
     def size(self):
@@ -39,9 +43,9 @@ class Vocabulary:
 
 
 class SequenceBuilder:
-    def __init__(self, tokenizer, vocab, max_text_tokens=128, max_sequence_tokens=1024, dynamic_object=False):
+    def __init__(self, tokenizer, vocab, max_text_tokens=128, max_sequence_tokens=1024, *, stride):
         self.tokenizer, self.vocab = tokenizer, vocab
-        self.dynamic_object = dynamic_object
+        self.stride = stride
         self.max_text_tokens, self.max_sequence_tokens = max_text_tokens, max_sequence_tokens
 
     def prefix(self, codes, mode, text, frames, fps, gender, dataset):
@@ -61,7 +65,15 @@ class SequenceBuilder:
                 ids = codes[key]
                 if any(x < 0 or x >= v.codebook_size for x in ids):
                     raise ValueError("Motion code outside its codebook")
-                result.extend(v.token(v.offset(key) + x) for x in ids)
+                if key == "object":
+                    if len(ids) != (frames + self.stride - 1) // self.stride:
+                        raise ValueError("Observed object codes must cover the valid frames")
+                    for j, code in enumerate(ids):
+                        result.append(v.token(v.offset(key) + code))
+                        count = min(self.stride, frames - j * self.stride)
+                        result.extend([v.token(v.object_frame)] * count)
+                else:
+                    result.extend(v.token(v.offset(key) + x) for x in ids)
             else:
                 result.append(v.token(v.missing))
         result.append(v.token(v.target))
@@ -120,6 +132,5 @@ def build_training_batch(batch, codecs, builder, modes=None, text_dropout=0., te
                                      codecs.config.dataset)
         examples.append(example)
     packed = builder.collate(examples, batch["human"].device)
-    if builder.dynamic_object:
-        packed["condition"] = object_condition(view, selected)
+    packed["condition"] = object_condition(view, selected)
     return packed

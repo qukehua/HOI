@@ -6,8 +6,7 @@ seed: 42
 cpu_threads: 4
 window: 120
 stride: 60
-output: runs/token_ar/omomo/qwen35_9b_tasks3_dynamic_bps
-# Keep the previous backbone with its original codebook.
+output: runs/token_ar/omomo/qwen35_9b_tasks3_d4
 codecs: runs/token_ar/omomo/vae_hand_v1/best.pt
 # Local snapshot of Qwen/Qwen3.5-9B-Base @ 68c46c4b3498877f3ef123c856ecfde50c39f404.
 # Official Qwen3.5 has no 8B checkpoint. 9B-Base is the next dense base for the size ablation.
@@ -23,7 +22,7 @@ learning_rate: 2.0e-05
 weight_decay: 0.01
 gradient_clip: 1.0
 geometry_tokens: 8
-dynamic_object: true
+object_input: d4_frame_tokens_v1
 max_text_tokens: 128
 max_sequence_tokens: 512
 # 111 text-to-HOI, 101 object-to-human, 011 human-to-object.
@@ -47,5 +46,5 @@ attention_backend: sdpa
 sync_each_batch: true
 use_swanlab: true
 swanlab_project: HOI
-swanlab_run_name: omomo_qwen35_9b_tasks3_dynamic_bps
+swanlab_run_name: omomo_qwen35_9b_tasks3_d4
 swanlab_mode: online

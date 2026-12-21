@@ -15,6 +15,7 @@ from .. import MODALITIES
 # Codec reconstruction probes. These are not generation tasks and have no vocabulary tokens.
 PROBES = ("100", "010", "001", "111")
 from ..body import BodyGeometry, digest_file
+from ..hand_lock import LOCK_METHOD, lock_hands
 from .codecs import canonicalize, load_codecs
 from ..contact_offset import contact_active, contact_decode_threshold
 from ..data import MotionDataset
@@ -127,10 +128,6 @@ def evaluate_codecs(checkpoint, output, *, manifest=None, contact_support=None, 
             reference_digest.update(target[key][0, valid].cpu().numpy().astype("<f4").tobytes())
         frame_ids.extend(ids)
         gt_vertices, _ = geometry(target["human"][:, valid], target["gender"])
-        pred_vertices, _ = geometry(decoded["human"][None, valid], target["gender"])
-        human_extra = dict(
-            HUMAN_TRANSL_L2=float((decoded["human"][valid, -3:] - target["human"][0, valid, -3:]).norm(dim=-1).mean()),
-            HUMAN_V2V_690=float((pred_vertices - gt_vertices).norm(dim=-1).mean()))
         native_contact = np.asarray(contact_active(target["surface_contact"][0, valid].detach().cpu().numpy()))
         decoded_contact = contact_active(decoded["contact"][valid].cpu().numpy(), threshold=contact_threshold)
         geometry_contact = mesh_contacts(gt_vertices[0].cpu().numpy().astype(np.float64),
@@ -145,9 +142,15 @@ def evaluate_codecs(checkpoint, output, *, manifest=None, contact_support=None, 
             # Observed modalities stay exact, as in complete(); do not round-trip them.
             states = {key: decoded[key][None] if bit == "1" else batch[key][:, :n]
                       for key, bit in zip(MODALITIES, mode)}
+            if mode == "101":
+                human, _ = lock_hands(states["human"][0], states["object"][0], vertices, target["gender"], geometry)
+                states["human"] = human[None]
             report = reconstruction(states, target, geometry, mode, vertices, _ProbabilityDecoder(), .5, selected)
             if mode[0] == "1":
-                report["metrics"].update(human_extra)
+                pred_vertices, _ = geometry(states["human"][:, valid], target["gender"])
+                report["metrics"].update(
+                    HUMAN_TRANSL_L2=float((states["human"][0, valid, -3:] - target["human"][0, valid, -3:]).norm(dim=-1).mean()),
+                    HUMAN_V2V_690=float((pred_vertices - gt_vertices).norm(dim=-1).mean()))
             report.update(mode=mode, sequence_id=entry["sequence_id"], window_start=start,
                           input_frames=n, selected_local_indices=selected.tolist(),
                           contact_diagnostics=contact_report["details"])
@@ -180,6 +183,8 @@ def evaluate_codecs(checkpoint, output, *, manifest=None, contact_support=None, 
                "MPJPE is pelvis-relative; HUMAN_TRANSL_L2 is world SMPL translation error.",
                "HUMAN_V2V_690 measures the 690 contact vertices, not the full human mesh.",
                "Generation distribution metrics and train references are not evaluated."])
+    if "101" in reports:
+        summary["hand_lock"] = LOCK_METHOD
     for mode, rows in reports.items():
         metrics, primary, micro = aggregate_reports(rows)
         summary["metrics"][mode], summary["reconstruction"][mode], summary["contact_micro"][mode] = metrics, primary, micro

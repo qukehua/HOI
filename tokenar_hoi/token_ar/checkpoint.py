@@ -49,8 +49,10 @@ def load_run(path, device="cpu", dtype="float32"):
         if digest_file(path / "adapter.pt") != saved["adapter_sha256"]:
             raise ValueError("Changed LoRA adapter")
         model, builder, _ = load_run(parent_path(path, saved), device, dtype)
-        layers = attach(model, **saved["lora"])
+        stride = saved["codec_config"]["stride"] if saved.get("adapter_object_encoder") else None
+        layers = attach(model, **saved["lora"], object_stride=stride)
         restore(layers, torch.load(path / "adapter.pt", weights_only=True, map_location="cpu"))
+        builder.dynamic_object = model.object_encoder is not None
         return model.eval().requires_grad_(False), builder, saved
     if digest_file(path / "codecs.pt") != saved["codec_sha256"]:
         raise ValueError("Checkpoint VQ codebook changed")
@@ -69,5 +71,6 @@ def load_run(path, device="cpu", dtype="float32"):
     tokenizer = AutoTokenizer.from_pretrained(path / "tokenizer", local_files_only=True, trust_remote_code=False)
     model.to(device=device, dtype=getattr(torch, dtype)).eval()
     builder = SequenceBuilder(tokenizer, model.vocab, saved["config"].get("max_text_tokens", 128),
-                              saved["config"].get("max_sequence_tokens", 1024))
+                              saved["config"].get("max_sequence_tokens", 1024),
+                              dynamic_object=model.object_encoder is not None)
     return model, builder, saved

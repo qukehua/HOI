@@ -50,19 +50,17 @@ def sample(models, observations, stats, args):
     cond = torch.stack([padded(object_features(o, surface, args.workers))
                         for o, surface in observations]).to(args.device)
     hands = hand_model.sample(torch.zeros_like(cond[..., :6]), cond, padding_mask=mask).cpu()
-    if not args.no_hand_processing:
-        lo, span = stats["lo"][HANDS], stats["span"][HANDS]
-        for i, (obj, (_, tree)) in enumerate(observations):
-            valid = hands[i, :len(obj)]
-            pos = (lo + .5 * (valid + 1) * span).reshape(-1, 2, 3)
-            valid[:] = 2 * (lock_hands(pos, obj, tree).flatten(1) - lo) / span - 1
+    lo, span = stats["lo"][HANDS], stats["span"][HANDS]
+    for i, (obj, (_, tree)) in enumerate(observations):
+        valid = hands[i, :len(obj)]
+        pos = (lo + .5 * (valid + 1) * span).reshape(-1, 2, 3)
+        valid[:] = 2 * (lock_hands(pos, obj, tree).flatten(1) - lo) / span - 1
     x = torch.zeros(len(hands), WINDOW, 204)
     x[..., HANDS] = hands
     x = x.to(args.device)
     bodies = body_model.sample(x, condition_mask(x), padding_mask=mask).cpu()
-    if not args.no_hand_processing:
-        for i, (obj, _) in enumerate(observations):
-            fix_tail(bodies[i, :len(obj)], hands[i, :len(obj)].reshape(-1, 2, 3))
+    for i, (obj, _) in enumerate(observations):
+        fix_tail(bodies[i, :len(obj)], hands[i, :len(obj)].reshape(-1, 2, 3))
     return bodies
 
 
@@ -151,7 +149,7 @@ def evaluate(args):
     tasks = build_task_summary({key: dict(primary=primary, micro=micro, windows=len(reports), frames=len(ids))})
     summary = dict(dataset="omomo", split=args.split, sampler="omomo_ddpm", stage1=cfg1, stage2=cfg2,
                    training_data=source, seed=args.seed, batch_size=args.batch_size, window=WINDOW,
-                   hand_processing=not args.no_hand_processing, shape="train_mean_by_gender",
+                   hand_processing=True, shape="train_mean_by_gender",
                    limit_windows=args.limit, evaluated_frames=len(ids), evaluation_frames_sha256=fingerprint(sorted(ids)),
                    reference_values_sha256=digest.hexdigest(), support_sha256=geometry.support_hash,
                    protocol=protocol, metrics={key: metrics}, reconstruction={key: primary},

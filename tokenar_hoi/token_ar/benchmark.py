@@ -16,7 +16,7 @@ from .checkpoint import codec_path, load_run
 from .vae.codecs import load_codecs
 from .contact_offset import contact_decode_threshold
 from .data import MotionDataset
-from .hand_lock import LOCK_METRES, lock_hands
+from .hand_lock import LOCK_METRES, LOCK_METHOD, lock_prediction
 from .evaluate import ProbabilityDecoder
 from .evaluation_protocol import (MODE_DESCRIPTIONS, OMOMO_PROTOCOL, add_protocol_arguments, aggregate_reports, fingerprint,
                                   frame_plan, protocol_options, window_selection)
@@ -79,14 +79,12 @@ def motion_text_table(evaluator, dataset, predictions, device, seed, view, *, co
 def benchmark(checkpoint, output, *, modes=None, split="val", seed=42, temperature=0., top_k=50,
               limit=None, device="cpu", dtype="bfloat16", profile="tridi",
               eval_fps=None, train_reference_fps=None, generation_frame="pelvis",
-              body_models="data/smplx_models", refiner=None, motion_text_evaluator=None, hand_lock=False):
+              body_models="data/smplx_models", refiner=None, motion_text_evaluator=None):
     if modes is None:
         modes = list(TASK_MODES)
     if (not modes or any(m not in MODES for m in modes) or len(set(modes)) != len(modes)
             or split not in ("val", "test") or (limit is not None and limit < 1)):
         raise ValueError("Specify distinct H/O/C modes, a val/test split and a positive limit")
-    if hand_lock and "101" not in modes:
-        raise ValueError("--hand-lock requires object-to-human mode 101")
     output = Path(output)
     if output.exists():
         raise FileExistsError(output)
@@ -130,7 +128,7 @@ def benchmark(checkpoint, output, *, modes=None, split="val", seed=42, temperatu
     coverage = frame_plan(dataset.records, 0.) if full_human else plan
     output.mkdir(parents=True)
     reports, bags, ids, meshes = {}, {}, [], {}
-    coarse_reports, figure_predictions, unlocked = {}, [], {}
+    coarse_reports, figure_predictions = {}, []
     reference_digest = hashlib.sha256()
     total = len(dataset) if limit is None else min(limit, len(dataset))
     for index in range(total):
@@ -168,9 +166,10 @@ def benchmark(checkpoint, output, *, modes=None, split="val", seed=42, temperatu
             target = {"human": reference["human"][:, :n], "object": reference["object"][:, :n],
                       "surface_contact": batch["contact"][:, :n], "gender": batch["gender"],
                       "valid_frames": batch["valid_frames"][:, :n]}
+            lock_stats = {}
             values, _ = complete(model, codecs, builder, batch, mode, prompt,
                                  seed + index * 1009 + (0 if condition == "with_text" else 17),
-                                 temperature, top_k)
+                                 temperature, top_k, geometry=geometry, lock_stats=lock_stats)
             key = report_key(mode, condition)
             refined = correction is not None and bool(str(prompt).strip()) == cache_text
             coarse_report = None
@@ -183,17 +182,12 @@ def benchmark(checkpoint, output, *, modes=None, split="val", seed=42, temperatu
                     values, _ = correction(values, mode, batch["object_bps"][0], batch["gender"][0],
                                             float(batch["fps"][0]), geometry,
                                             torch.tensor(vertices, device=device, dtype=torch.float32))
+                if mode == "101":
+                    values = lock_prediction(values, batch, geometry, lock_stats)
             states = {name: values[name][None] for name in ("human", "object", "contact")}
-            if hand_lock and mode == "101":
-                before = reconstruction(states, target, geometry, mode, vertices, frame_indices=scoring)
-                unlocked.setdefault(key, []).append(before)
-                corrected, lock_stats = lock_hands(values["human"], values["object"], vertices,
-                                                    batch["gender"], geometry)
-                states["human"] = corrected[None]
-                report = reconstruction(states, target, geometry, mode, vertices, frame_indices=scoring)
-                report.update(hand_lock=lock_stats, before_hand_lock=before["metrics"])
-            else:
-                report = reconstruction(states, target, geometry, mode, vertices, ProbabilityDecoder(), .5, scoring)
+            report = reconstruction(states, target, geometry, mode, vertices, ProbabilityDecoder(), .5, scoring)
+            if mode == "101":
+                report["hand_lock"] = lock_stats
             if evaluator_model is not None and task == "text_to_hoi":
                 predicted = {name: values[name].detach().to("cpu")[None] for name in MODALITIES}
                 predicted.update(valid_frames=torch.ones(1, values["human"].shape[0], dtype=torch.bool),
@@ -278,21 +272,19 @@ def benchmark(checkpoint, output, *, modes=None, split="val", seed=42, temperatu
         summary["motion_text"] = figure
         summary["motion_text_evaluator"] = str(motion_text_evaluator)
     summary["tasks"] = build_task_summary(aggregated, figure)
-    if hand_lock:
-        summary["hand_lock"] = dict(threshold_m=LOCK_METRES, method="first_contact_arm_ik",
-                                    before={}, counts={})
-        for key, rows in unlocked.items():
+    summary["dynamic_object"] = builder.dynamic_object
+    if "101" in modes:
+        summary["hand_lock"] = dict(threshold_m=LOCK_METRES, method=LOCK_METHOD, counts={})
+        for key, rows in reports.items():
+            if not key.startswith("101/"):
+                continue
             condition = key.split("/")[1]
-            summary["hand_lock"]["before"][condition] = aggregate_reports(rows)[1]
-            locks = [row["hand_lock"] for row in reports[key]]
+            locks = [row["hand_lock"] for row in rows]
             summary["hand_lock"]["counts"][condition] = {
                 "windows": len(rows),
                 "windows_with_updates": sum(s["locked_hand_frames"] > 0 for s in locks),
                 "locked_hand_frames": sum(s["locked_hand_frames"] for s in locks),
                 "unreachable_hand_frames": sum(s["unreachable_hand_frames"] for s in locks)}
-        print("Before hand lock", flush=True)
-        _print_tasks({"object_to_human": summary["hand_lock"]["before"]})
-        print("After hand lock", flush=True)
     _print_tasks(summary["tasks"])
     write_json(output / "summary.json", summary)
     return summary
@@ -334,7 +326,6 @@ def main():
     parser.add_argument("--dtype", choices=("float32", "bfloat16", "float16"), default="bfloat16")
     parser.add_argument("--body-models", default="data/smplx_models")
     parser.add_argument("--refiner", help="Optional continuous refiner; also reports paired coarse reconstruction")
-    parser.add_argument("--hand-lock", action="store_true", help="Apply 3 cm arm IK to 101 and report both scores")
     parser.add_argument("--motion-text-evaluator",
                         help="Frozen evaluator last.pt. Adds FID, R-precision Top-1/2/3 and Diversity for mode 111")
     args = vars(parser.parse_args())

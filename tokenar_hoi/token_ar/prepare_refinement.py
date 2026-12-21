@@ -15,6 +15,7 @@ from .checkpoint import codec_path, load_run
 from .vae.codecs import load_codecs
 from .data import MotionDataset
 from .sample import complete, output_frame
+from .hand_lock import LOCK_METHOD
 
 CACHE_KIND = "token_ar_refinement_cache_v1"
 
@@ -37,7 +38,7 @@ def prepare(checkpoint, output, device="cuda:0", dtype="bfloat16", modes=None,
     model.requires_grad_(False)
     cfg = saved["config"]
     codecs, _ = load_codecs(codec_path(checkpoint), cfg["dataset"], saved["support_sha256"], device)
-    geometry = BodyGeometry(cfg["dataset"], cfg["contact_support"], body_models)
+    geometry = BodyGeometry(cfg["dataset"], cfg["contact_support"], body_models).to(device)
     if geometry.support_hash != saved["support_sha256"]:
         raise ValueError("Contact support changed")
     if digest_file(cfg["manifest"]) != saved["manifest_sha256"]:
@@ -52,6 +53,8 @@ def prepare(checkpoint, output, device="cuda:0", dtype="bfloat16", modes=None,
                     dtype=dtype, seed=seed, modes=list(modes), limit_per_split=limit,
                     normalization={key: {name: getattr(codecs.models[key], name).cpu().tolist()
                                          for name in ("mean", "std")} for key in ("human", "object", "contact")})
+    if "101" in modes:
+        metadata["hand_lock"] = LOCK_METHOD
     if "111" in modes and output_frame(codecs, "111") == "human_canonical":
         metadata["text_to_hoi_frame"] = "human_canonical"
     if resume and json.loads((output / "metadata.json").read_text(encoding="utf-8")) != metadata:
@@ -92,7 +95,7 @@ def prepare(checkpoint, output, device="cuda:0", dtype="bfloat16", modes=None,
                     count += 1
                     continue
                 values, _ = complete(model, codecs, builder, batch, mode, prompt,
-                                     seed + index * 1009, temperature, top_k)
+                                     seed + index * 1009, temperature, top_k, geometry=geometry)
                 filename = f"{split}_{index:06d}_{mode}.npz"
                 path = output / filename
                 temporary = path.with_suffix(".partial")

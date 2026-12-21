@@ -5,6 +5,8 @@ from contextlib import contextmanager
 import torch
 from torch import nn
 
+from ..stage1.object_condition import ObjectMotionEncoder
+
 
 class LoRALinear(nn.Module):
     def __init__(self, base, rank, alpha):
@@ -26,7 +28,7 @@ class LoRALinear(nn.Module):
         return y + (delta * self.scale).to(y.dtype)
 
 
-def attach(model, rank, alpha, targets):
+def attach(model, rank, alpha, targets, *, object_stride=None):
     """Freeze the entire parent, including any Stage 2 adapters and HOI heads."""
     if not isinstance(rank, int) or rank < 1 or not math.isfinite(alpha) or alpha <= 0:
         raise ValueError("Invalid LoRA rank/alpha")
@@ -44,6 +46,11 @@ def attach(model, rank, alpha, targets):
         branch = LoRALinear(layer, rank, alpha)
         model.backbone.set_submodule(path, branch)
         layers[path] = branch
+    if object_stride is not None:
+        if model.object_encoder is None:
+            model.object_encoder = ObjectMotionEncoder(model.backbone.config.hidden_size, object_stride)
+        model.object_encoder.to(device=model.motion_head.weight.device, dtype=torch.float32).requires_grad_(True)
+        layers["object_encoder"] = model.object_encoder
     return layers
 
 
@@ -61,8 +68,14 @@ def reference_policy(layers):
 
 
 def parameters_by_name(layers):
-    return {f"{name}.{side}": getattr(layer, side).weight
-            for name, layer in layers.items() for side in ("down", "up")}
+    params = {}
+    for name, layer in layers.items():
+        if isinstance(layer, ObjectMotionEncoder):
+            params.update({f"{name}.{k}": p for k, p in layer.named_parameters()})
+        else:
+            for side in ("down", "up"):
+                params[f"{name}.{side}"] = getattr(layer, side).weight
+    return params
 
 
 @torch.no_grad()

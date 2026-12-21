@@ -4,13 +4,17 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from torch import nn
 
+from ..mesh_geometry import basis_points
 from .posttrain_dist import sync_adapter_cpu
 from .stage1.model import TokenHOI
+from .stage1.object_condition import _dynamic_features, _surface, object_condition
 from .stage1.sequence import SequenceBuilder, Vocabulary
 from .stage2.lora import attach, parameters_by_name, reference_policy, restore
 from .stage3.grpo import log_distribution, objective
@@ -62,6 +66,65 @@ class TestPostTraining(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(42)
         self.model = TokenHOI(TinyBackbone(), Vocabulary(8, 7, 1))
+
+    def test_dynamic_geometry_only_for_observed_frames(self):
+        vertices = np.array([[0., 0., 0.], [.4, 0., .1], [.1, .3, -.2]])
+        obj = torch.full((3, 3, 9), float("nan"))
+        obj[0, :2] = torch.tensor([[1, 2, 3, 1, 0, 0, 0, 1, 0],
+                                   [-1, 0, 2, 0, -1, 0, 1, 0, 0]])
+        view = dict(object=obj, valid_frames=torch.tensor([[1, 1, 0], [1]*3, [1]*3]),
+                    object_mesh_path=["synthetic"], object_mesh_scale=[2.])
+        self.addCleanup(_surface.cache_clear)
+        self.addCleanup(_dynamic_features.cache_clear)
+        with patch("tokenar_hoi.token_ar.stage1.object_condition.load_mesh_asset",
+                   return_value=(vertices, None)):
+            features, lengths = object_condition(view, ["101", "011", "111"])
+            repeated, _ = object_condition(view, ["101", "011", "111"])
+        self.assertEqual(_dynamic_features.cache_info().hits, 1)
+        torch.testing.assert_close(features, repeated)
+        self.assertEqual(lengths.tolist(), [2, 0, 0])
+        self.assertEqual(features[1:].count_nonzero(), 0)
+        self.assertIsNone(object_condition({}, ["011", "111"]))
+        for i, rot in enumerate([np.eye(3), np.array([[0,-1,0],[1,0,0],[0,0,1]])]):
+            world = 2 * vertices @ rot.T + obj[0, i, :3].numpy()
+            anchors = basis_points() + world.mean(0)
+            nearest = np.linalg.norm(world[None] - anchors[:, None], axis=-1).argmin(-1)
+            np.testing.assert_allclose(features[0, i, 9:12], world.mean(0), atol=1e-6)
+            np.testing.assert_allclose(features[0, i, 12:].reshape(-1, 3),
+                                       world[nearest] - anchors, atol=1e-6)
+
+    def test_dynamic_encoder_warm_start_mask_and_replay(self):
+        v = self.model.vocab
+        code = v.offset("object")
+        ids = v.token(torch.tensor([[v.geometry, code, code+1, v.target, code],
+                                    [v.geometry, v.missing, v.missing, v.target, code]]))
+        bps = torch.randn(2, 1024, 3)
+        old = self.model.embeddings(ids, bps).detach()
+        layers = attach(self.model, 2, 4, ["q_proj"], object_stride=2)
+        cond = (torch.randn(2, 4, 3084), torch.tensor([3, 0]))
+        first = self.model.embeddings(ids, bps, cond)
+        self.assertTrue(torch.equal(first, old))
+        first.sum().backward()
+        out = parameters_by_name(layers)["object_encoder.out.weight"]
+        self.assertGreater(out.grad.abs().sum(), 0)
+        with torch.no_grad():
+            out.normal_(std=.01)
+        updated = self.model.embeddings(ids, bps, cond)
+        self.assertEqual((updated != old).any(-1).tolist(),
+                         [[False, True, True, False, False], [False]*5])
+        cond[0][:, 3] = float("nan")
+        torch.testing.assert_close(self.model.embeddings(ids, bps, cond), updated)
+        with reference_policy(layers):
+            torch.testing.assert_close(self.model.embeddings(ids, bps, cond), old)
+        single = tuple(t[:1] for t in cond)
+        order = SequenceBuilder.order("101", 2)
+        prefix = ids[0, :4]
+        codes, sampled = self.model.generate_group(prefix.tolist(), order, bps[:1], 42, .85, 0, 3, single)
+        actions = torch.stack([codes[k] for k in dict.fromkeys(order)], -1).flatten(1)
+        offsets = torch.tensor([v.offset(k) for k in order])
+        full = torch.cat([prefix.expand(3, -1), v.token(actions + offsets)], 1)
+        replay = log_distribution(self.model, full, bps[:1].expand(3,-1,-1), offsets, v.codebook_size, .85, single)
+        torch.testing.assert_close(sampled, replay.gather(-1, actions[..., None]).squeeze(-1))
 
     def test_stacked_adapters_and_frozen_reference(self):
         x = torch.randn(3, 8)

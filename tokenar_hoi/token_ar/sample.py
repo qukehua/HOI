@@ -17,7 +17,8 @@ from .canonical import restore_scene
 from .vae.codecs import canonicalize, load_codecs
 from .contact_offset import CONTACT_CAP, contact_active, contact_decode_threshold
 from .data import MotionDataset, load_record
-from .hand_lock import LOCK_METRES, lock_hands
+from .hand_lock import LOCK_METRES, LOCK_METHOD, lock_prediction
+from .stage1.object_condition import object_condition
 from .refinement import check_sampler, load_refiner
 
 
@@ -48,10 +49,10 @@ def generation_prompt(codecs, builder, batch, mode, text=None):
 
 @torch.no_grad()
 def complete(model, codecs, builder, batch, mode, text=None, seed=42, temperature=1., top_k=50, *,
-             canonical_output=False):
+             geometry=None, lock_stats=None):
     prefix, order, known, view, anchor, n = generation_prompt(codecs, builder, batch, mode, text)
-    observed = view if canonical_output else batch
-    request = (prefix, order, batch["object_bps"], seed, temperature, top_k)
+    condition = object_condition(view, [mode]) if builder.dynamic_object else None
+    request = (prefix, order, batch["object_bps"], seed, temperature, top_k, condition)
     # Root embeddings stay sharded until FSDP enters forward. A direct generate_codes
     # call sees a 1-D flat shard and F.embedding rejects it.
     generated = (model(generation=request) if hasattr(model, "_fsdp_wrapped_module")
@@ -59,8 +60,8 @@ def complete(model, codecs, builder, batch, mode, text=None, seed=42, temperatur
     values = {}
     for k, bit in zip(MODALITIES, mode):
         values[k] = (codecs.models[k].decode(torch.tensor(generated[k], device=batch["valid_frames"].device), n)
-                     if bit == "1" else observed[k][0, :n].clone())
-    if anchor is not None and not canonical_output:
+                     if bit == "1" else batch[k][0, :n].clone())
+    if anchor is not None:
         human_in = values["human"] if mode[0] == "1" else view["human"][0, :n]
         obj_in = values["object"] if mode[1] == "1" else view["object"][0, :n]
         human_w, obj_w = restore_scene(human_in[None], obj_in[None], anchor, codecs.config.dataset)
@@ -73,14 +74,14 @@ def complete(model, codecs, builder, batch, mode, text=None, seed=42, temperatur
         values["human"] = h
     if mode[1] == "1":
         values["object"] = o
+    if mode == "101":
+        values = lock_prediction(values, batch, geometry, lock_stats)
     return values, {k: generated[k] if mode[i] == "1" else known[k] for i, k in enumerate(MODALITIES)}
 
 
 def sample(checkpoint, manifest, reference, output, mode, frames=120, start=0, seed=42,
            device="cpu", dtype="float32", text_conditioned=False, text=None, temperature=1., top_k=50,
-           contact_support=None, body_models="data/smplx_models", refiner=None, hand_lock=False):
-    if hand_lock and mode != "101":
-        raise ValueError("--hand-lock requires object-to-human mode 101")
+           contact_support=None, body_models="data/smplx_models", refiner=None):
     destination = Path(output)
     if destination.suffix != ".npz" or destination.exists():
         raise ValueError("Choose a new .npz output file")
@@ -113,7 +114,9 @@ def sample(checkpoint, manifest, reference, output, mode, frames=120, start=0, s
         text = batch["text"][0] if text_conditioned else ""
         if text_conditioned and not text.strip():
             raise ValueError("Requested text condition is missing")
-    values, tokens = complete(model, codecs, builder, batch, mode, text, seed, temperature, top_k)
+    lock_stats = {}
+    values, tokens = complete(model, codecs, builder, batch, mode, text, seed, temperature, top_k,
+                              geometry=geometry, lock_stats=lock_stats)
     coarse = None
     if refiner:
         correction, refinement_saved = load_refiner(refiner, saved, digest_file(Path(checkpoint) / "metadata.json"),
@@ -125,12 +128,8 @@ def sample(checkpoint, manifest, reference, output, mode, frames=120, start=0, s
         with torch.no_grad():
             values, _ = correction(coarse, mode, batch["object_bps"][0], batch["gender"][0],
                                     float(batch["fps"][0]), geometry, vertices)
-    if hand_lock:
-        mesh, _ = load_mesh_asset(batch["object_mesh_path"][0])
-        previous = values["human"]
-        corrected, lock_stats = lock_hands(previous, values["object"], mesh * float(batch["object_mesh_scale"][0]),
-                                            batch["gender"], geometry)
-        values = {**values, "human": corrected}
+        if mode == "101":
+            values = lock_prediction(values, batch, geometry, lock_stats)
     with torch.no_grad():
         vertices, joints = geometry(values["human"][None], batch["gender"])
     contact = values["contact"].cpu().numpy()
@@ -142,10 +141,11 @@ def sample(checkpoint, manifest, reference, output, mode, frames=120, start=0, s
         arrays.update(refiner_sha256=digest_file(refiner), refiner_path=str(refiner),
                       tokens_describe="coarse_vq_output",
                       **{"coarse_" + k: v.cpu().numpy() for k, v in coarse.items()})
-    if hand_lock:
-        arrays.update(hand_lock_threshold_m=LOCK_METRES, hand_lock_first_frame=lock_stats["first_frame"],
+    if mode == "101":
+        arrays.update(hand_lock_method=LOCK_METHOD, hand_lock_threshold_m=LOCK_METRES,
+                      hand_lock_first_frame=lock_stats["first_frame"],
                       hand_lock_unreachable_frames=lock_stats["unreachable_hand_frames"],
-                      before_hand_lock_human_params=previous.cpu().numpy(), tokens_describe="coarse_vq_output")
+                      tokens_describe="coarse_vq_output")
     for key, bit in zip(MODALITIES, mode):
         arrays[key + "_tokens"] = np.asarray(tokens[key], np.int64)
         arrays[key + "_mask"] = np.full(values[key].shape, bit == "0", bool)
@@ -187,7 +187,6 @@ def main():
     parser.add_argument("--contact-support")
     parser.add_argument("--body-models", default="data/smplx_models")
     parser.add_argument("--refiner", help="Optional trained continuous refiner best.pt")
-    parser.add_argument("--hand-lock", action="store_true", help="Apply first-contact 3 cm arm IK to mode 101")
     torch.set_num_threads(4)
     args = parser.parse_args()
     if args.task and args.mode and TASKS[args.task] != args.mode:

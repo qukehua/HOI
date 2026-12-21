@@ -5,6 +5,7 @@ import torch
 
 from .. import MODALITIES, MODES
 from ..tasks import condition_text
+from .object_condition import object_condition
 
 
 @dataclass(frozen=True)
@@ -38,8 +39,9 @@ class Vocabulary:
 
 
 class SequenceBuilder:
-    def __init__(self, tokenizer, vocab, max_text_tokens=128, max_sequence_tokens=1024):
+    def __init__(self, tokenizer, vocab, max_text_tokens=128, max_sequence_tokens=1024, dynamic_object=False):
         self.tokenizer, self.vocab = tokenizer, vocab
+        self.dynamic_object = dynamic_object
         self.max_text_tokens, self.max_sequence_tokens = max_text_tokens, max_sequence_tokens
 
     def prefix(self, codes, mode, text, frames, fps, gender, dataset):
@@ -103,16 +105,21 @@ class SequenceBuilder:
 
 
 def build_training_batch(batch, codecs, builder, modes=None, text_dropout=0., texts=None):
-    encoded = codecs.encode(batch)
-    examples = []
+    view, _ = codecs.canonical_view(batch)
+    encoded = codecs.encode_view(view)
+    examples, selected = [], []
     if texts is not None and len(texts) != len(batch["human"]):
         raise ValueError("Text override must match the batch")
     for i in range(len(batch["human"])):
         mode = modes[i] if modes is not None else MODES[int(torch.randint(len(MODES), ()))]
+        selected.append(mode)
         text = texts[i] if texts is not None else condition_text(mode, batch["text"][i], text_dropout)
         codes = {k: encoded[k][i].tolist() for k in MODALITIES}
         example, _ = builder.example(codes, mode, text, int(batch["valid_frames"][i].sum()),
                                      float(batch["fps"][i]), "male" if batch["gender"][i] else "female",
                                      codecs.config.dataset)
         examples.append(example)
-    return builder.collate(examples, batch["human"].device)
+    packed = builder.collate(examples, batch["human"].device)
+    if builder.dynamic_object:
+        packed["condition"] = object_condition(view, selected)
+    return packed

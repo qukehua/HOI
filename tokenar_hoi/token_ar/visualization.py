@@ -332,7 +332,7 @@ def generate_window(model, codecs, builder, batch, mode, body_models, *, text=No
     from .refinement import check_sampler, load_refiner
     from ..mesh_geometry import load_mesh_asset
 
-    values, tokens = complete(model, codecs, builder, batch, mode, text, seed, temperature, top_k)
+    values, tokens = complete(model, codecs, builder, batch, mode, text, seed, temperature, top_k, geometry=geometry)
     if refiner:
         if saved is None or checkpoint is None or geometry is None:
             raise ValueError("Refiner visualization needs checkpoint metadata and BodyGeometry")
@@ -349,6 +349,9 @@ def generate_window(model, codecs, builder, batch, mode, body_models, *, text=No
         vertices = torch.tensor(mesh * scale, device=batch["human"].device, dtype=torch.float32)
         values, _ = correction(values, mode, batch["object_bps"][0], batch["gender"][0],
                                float(batch["fps"][0]), geometry, vertices)
+        if mode == "101":
+            from .hand_lock import lock_prediction
+            values = lock_prediction(values, batch, geometry)
 
     n = int(batch["valid_frames"][0].sum())
     gender = "male" if int(batch["gender"][0]) else "female"
@@ -435,7 +438,7 @@ def visualize_backbone(checkpoint, output, *, task=None, mode=None, split="val",
         result = generate_window(
             model, codecs, builder, batch, mode, body_models, text=prompt, seed=seed + rank,
             temperature=temperature, top_k=top_k, refiner=refiner, saved=saved,
-            checkpoint=checkpoint, geometry=geometry if refiner else None)
+            checkpoint=checkpoint, geometry=geometry)
         local, object_faces = load_object_rest_mesh(entry["object_mesh_path"],
                                                     entry.get("object_mesh_scale", 1.0), mesh_cache)
         gt_object = object_world(local, result["gt_object"].numpy())

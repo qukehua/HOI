@@ -47,7 +47,6 @@ def main():
     evaluate.add_argument("--stage2", type=Path, required=True)
     evaluate.add_argument("--split", choices=("val", "test"), default="test")
     evaluate.add_argument("--eval-fps", type=float)
-    evaluate.add_argument("--no-hand-processing", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(args.threads)
     if args.action == "prepare":

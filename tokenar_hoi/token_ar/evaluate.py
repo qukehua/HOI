@@ -16,6 +16,7 @@ from .data import load_record
 from .evaluation_protocol import frame_plan, window_selection
 from .contact_offset import contact_active
 from .metrics import reconstruction
+from .hand_lock import LOCK_METHOD, lock_hands
 
 
 class ProbabilityDecoder:
@@ -85,8 +86,15 @@ def evaluate(prediction, reference, manifest, checkpoint, output, device="cpu", 
     mesh_path = row.get("object_mesh_path") or str(record["object_mesh_path"])
     scale = row.get("object_mesh_scale", float(record.get("object_mesh_scale", 1.)))
     vertices, _ = load_mesh_asset(mesh_path)
+    if mode == "101" and str(values.get("hand_lock_method")) != LOCK_METHOD:
+        # Bring legacy sample archives into the same protocol before scoring.
+        human, _ = lock_hands(states["human"][0], states["object"][0], vertices * scale,
+                              targets["gender"], geometry)
+        states["human"] = human[None]
     report = reconstruction(states, targets, geometry, mode, vertices * scale,
                             ProbabilityDecoder(), frame_indices=selected)
+    if mode == "101":
+        report["hand_lock"] = LOCK_METHOD
     report.update(architecture=ARCHITECTURE, mode=mode, coordinate_frame=coordinate_frame, eval_fps=eval_fps,
                   text_prompt=str(values["text_prompt"]),
                   frame_indices=selected.tolist(), frame_ids=frame_ids,

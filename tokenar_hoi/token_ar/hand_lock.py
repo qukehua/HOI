@@ -1,13 +1,27 @@
-"""Optional object-to-human postprocessing on generated SMPL arm rotations."""
+"""Mandatory object-to-human postprocessing on generated SMPL arm rotations."""
 import torch
 from torch.nn import functional as F
 from scipy.spatial import cKDTree
 
 from ..geometry import SMPL_PARENTS, matrix_to_rotation6d, rotation6d_to_matrix
+from ..mesh_geometry import load_mesh_asset
 from .body import split_human
 from .metrics import OMOMO_JOINTS
 
 LOCK_METRES = 0.03
+LOCK_METHOD = "first_contact_arm_ik_3cm_v1"
+
+
+def lock_prediction(values, batch, geometry, stats=None):
+    """Finalize one 101 window, using only the generated pose and observed object."""
+    if geometry is None:
+        raise ValueError("Object-to-human decoding requires body geometry for hand locking")
+    vertices, _ = load_mesh_asset(batch["object_mesh_path"][0])
+    human, info = lock_hands(values["human"], values["object"], vertices * float(batch["object_mesh_scale"][0]),
+                             batch["gender"], geometry)
+    if stats is not None:
+        stats.update(info)
+    return {**values, "human": human}
 
 
 def _perpendicular(unit, hint):

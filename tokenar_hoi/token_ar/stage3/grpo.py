@@ -2,18 +2,22 @@
 import torch
 
 from .. import MODALITIES
+from ..canonical import restore_scene
+from ..hand_lock import lock_prediction
 from ..posttrain_dist import trace
 from ..sample import generation_prompt
+from ..stage1.object_condition import object_condition
 from ..stage2.lora import reference_policy
 from ..tasks import condition_text
 from ..vae.codecs import canonicalize
 from .rewards import PHASES, credit, score_group
 
 
-def log_distribution(policy, ids, bps, offsets, size, temperature):
+def log_distribution(policy, ids, bps, offsets, size, temperature, condition=None):
     # Last prefix position predicts the first token. No prompt, padding or synthetic EOS in the loss.
     inputs = ids[:, :-1]
-    logits = policy(input_ids=inputs, attention_mask=torch.ones_like(inputs), object_bps=bps)["logits"]
+    logits = policy(input_ids=inputs, attention_mask=torch.ones_like(inputs), object_bps=bps,
+                    condition=condition)["logits"]
     local = offsets[:, None] + torch.arange(size, device=ids.device)
     logits = logits[:, -len(offsets):].gather(2, local.expand(len(ids), -1, -1))
     return (logits.float() / temperature).log_softmax(-1)
@@ -24,11 +28,12 @@ def rollout(model, codecs, builder, batch, geometry, layers, cfg, seed):
     mode, group = cfg["mode"], cfg["group_size"]
     trace("building rollout prompt")
     text = condition_text(mode, batch["text"][0], cfg["text_dropout"])
-    prefix, order, _, view, _, n = generation_prompt(codecs, builder, batch, mode, text)
+    prefix, order, _, view, anchor, n = generation_prompt(codecs, builder, batch, mode, text)
+    condition = object_condition(view, [mode]) if builder.dynamic_object else None
     temp = cfg["temperature"]
     # Full local softmax: truncated top-k would change the support of importance ratios.
     trace(f"sampling group={group} frames={n} prefix={len(prefix)} tokens={len(order)}")
-    codes, old = model.generate_group(prefix, order, batch["object_bps"], seed, temp, 0, group)
+    codes, old = model.generate_group(prefix, order, batch["object_bps"], seed, temp, 0, group, condition)
     trace("VQ decoding and canonicalization")
     values = {}
     for key, bit in zip(MODALITIES, mode):
@@ -36,8 +41,17 @@ def rollout(model, codecs, builder, batch, geometry, layers, cfg, seed):
             values[key] = torch.stack([codecs.models[key].decode(row, n) for row in codes[key]])
         else:
             values[key] = view[key][:, :n].expand(group, -1, -1)
+    if mode == "101":
+        # Score the same native-scene pose and observed object as benchmark.
+        if anchor is not None:
+            expanded = {k: v.expand(group, *v.shape[1:]) for k, v in anchor.items()}
+            values["human"], _ = restore_scene(values["human"], values["object"], expanded, codecs.config.dataset)
+        values["object"] = batch["object"][:, :n].expand(group, -1, -1)
+        view = batch
     for i in range(group):
         h, o = canonicalize(values["human"][i], values["object"][i], codecs.config.dataset)
+        if mode == "101":
+            h = lock_prediction({"human": h, "object": values["object"][i]}, batch, geometry)["human"]
         if mode[0] == "1":
             values["human"][i] = h
         if mode[1] == "1":
@@ -56,7 +70,7 @@ def rollout(model, codecs, builder, batch, geometry, layers, cfg, seed):
     ids = torch.cat([actions.new_tensor(prefix).expand(group, -1),
                      builder.vocab.token(actions + offsets)], 1)
     bps = batch["object_bps"].expand(group, -1, -1)
-    args = (ids, bps, offsets, builder.vocab.codebook_size, temp)
+    args = (ids, bps, offsets, builder.vocab.codebook_size, temp, condition)
     trace("reference forward")
     with reference_policy(layers):
         reference = log_distribution(model, *args)

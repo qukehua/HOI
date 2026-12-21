@@ -6,6 +6,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .sequence import Vocabulary
+from .object_condition import ObjectMotionEncoder
 
 
 class TokenHOI(nn.Module):
@@ -21,6 +22,7 @@ class TokenHOI(nn.Module):
                                       nn.Linear(512, hidden))
         self.geometry_positions = nn.Parameter(torch.randn(vocab.geometry_tokens, hidden) * .02)
         self.gradient_checkpointing = False
+        self.object_encoder = None
 
     def configure_training(self, scope="full", last_layers=4, gradient_checkpointing=True):
         if scope not in ("full", "last_layers", "frozen"):
@@ -39,7 +41,7 @@ class TokenHOI(nn.Module):
         if gradient_checkpointing:
             self.backbone.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
-    def embeddings(self, input_ids, object_bps=None):
+    def embeddings(self, input_ids, object_bps=None, condition=None):
         is_motion = input_ids >= self.vocab.text_size
         words = self.backbone.get_input_embeddings()(input_ids.masked_fill(is_motion, 0))
         ids = (input_ids - self.vocab.text_size).masked_fill(~is_motion, self.vocab.pad)
@@ -53,16 +55,39 @@ class TokenHOI(nn.Module):
             geometry = self.geometry(points.to(self.geometry[0].weight.dtype)) + self.geometry_positions
             result = result.clone()
             result[geometry_mask] = geometry.to(result.dtype).reshape(-1, result.shape[-1])
+            if self.object_encoder is not None and self.object_encoder.enabled:
+                # Only observed prefix codes. Object targets in 011 and 111 must never get GT features.
+                start = self.vocab.token(self.vocab.offset("object"))
+                slots = (input_ids >= start) & (input_ids < start + self.vocab.codebook_size)
+                slots &= (input_ids == self.vocab.token(self.vocab.target)).cumsum(1) == 0
+                if condition is None:
+                    if slots.any():
+                        raise ValueError("Missing continuous object condition for 101")
+                    if self.training:
+                        # Mixed-task DDP ranks may have no 101 examples in this minibatch.
+                        zero = sum(p.reshape(-1)[0] * 0 for p in self.object_encoder.parameters())
+                        result = result + zero.to(result.dtype)
+                else:
+                    features, lengths = condition
+                    stride = self.object_encoder.stride
+                    counts = (lengths + stride - 1) // stride
+                    if not torch.equal(slots.sum(1), counts.expand(len(input_ids))):
+                        raise ValueError("Continuous condition does not match object prefix length")
+                    delta = self.object_encoder(features, lengths)
+                    if len(features) == 1 and len(input_ids) > 1:
+                        delta = delta.repeat(len(input_ids), 1)
+                    result[slots] = result[slots] + delta.to(result.dtype)
         return result
 
-    def forward(self, input_ids=None, attention_mask=None, object_bps=None, labels=None, *, generation=None):
+    def forward(self, input_ids=None, attention_mask=None, object_bps=None, labels=None, *, generation=None,
+                condition=None):
         # FSDP materializes root parameters only inside forward. Generation reads the
         # embedding tables directly, so callers under FSDP pass them through here.
         if generation is not None:
             return self.generate_codes(*generation)
         if input_ids is None or attention_mask is None:
             raise ValueError("AR forward needs input_ids and attention_mask")
-        output = self.backbone(inputs_embeds=self.embeddings(input_ids, object_bps),
+        output = self.backbone(inputs_embeds=self.embeddings(input_ids, object_bps, condition),
                                attention_mask=attention_mask, use_cache=False, return_dict=True)
         hidden = output.last_hidden_state
         if labels is None:
@@ -76,12 +101,12 @@ class TokenHOI(nn.Module):
         return {"loss": loss_sum / valid.sum(), "loss_sum": loss_sum, "token_count": valid.sum()}
 
     @torch.no_grad()
-    def generate_codes(self, prefix, order, object_bps, seed=42, temperature=1., top_k=50):
-        codes, _ = self.generate_group(prefix, order, object_bps, seed, temperature, top_k, 1)
+    def generate_codes(self, prefix, order, object_bps, seed=42, temperature=1., top_k=50, condition=None):
+        codes, _ = self.generate_group(prefix, order, object_bps, seed, temperature, top_k, 1, condition)
         return {k: v[0].tolist() for k, v in codes.items()}
 
     @torch.no_grad()
-    def generate_group(self, prefix, order, object_bps, seed, temperature, top_k, group):
+    def generate_group(self, prefix, order, object_bps, seed, temperature, top_k, group, condition=None):
         if not math.isfinite(temperature) or temperature < 0 or top_k < 0:
             raise ValueError("Invalid temperature/top_k")
         self.eval()
@@ -95,7 +120,7 @@ class TokenHOI(nn.Module):
         codes = {k: [] for k in ("human", "object", "contact")}
         past = None
         for key in order:
-            embedding = self.embeddings(ids, object_bps if past is None else None)
+            embedding = self.embeddings(ids, object_bps, condition) if past is None else self.embeddings(ids)
             result = self.backbone(inputs_embeds=embedding, attention_mask=attention,
                                    past_key_values=past, use_cache=True, return_dict=True)
             logits = self.motion_head(result.last_hidden_state[:, -1].to(self.motion_head.weight.dtype)).float()
@@ -154,4 +179,6 @@ def build_model(config, codec_config, backbone_config=None, pretrained=True):
     if config.get("max_sequence_tokens", 1024) > backbone.config.max_position_embeddings:
         raise ValueError("Requested context exceeds backbone context")
     model = TokenHOI(backbone, vocab)
+    if config.get("dynamic_object", False):
+        model.object_encoder = ObjectMotionEncoder(backbone.config.hidden_size, codec_config.stride)
     return model, tokenizer

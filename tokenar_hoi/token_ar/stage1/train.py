@@ -16,6 +16,7 @@ from ..checkpoint import read_metadata
 from ..vae.codecs import load_codecs
 from ..data import MotionDataset
 from ..evaluation_protocol import OMOMO_PROTOCOL
+from ..hand_lock import LOCK_METHOD
 from .model import build_model
 from .sequence import SequenceBuilder, build_training_batch
 from ..tasks import (TASK_MODES, choose_mode, condition_key, require_task_modes, task_mean,
@@ -172,11 +173,12 @@ def run(config, resume=None):
         model, _ = build_model(config, codecs.config, old["backbone_config"])
         tokenizer = AutoTokenizer.from_pretrained(Path(resume) / "tokenizer", local_files_only=True)
     else:
+        config = {"dynamic_object": True, **config}
         model, tokenizer = build_model(config, codecs.config)
     model.configure_training(config.get("train_scope", "full"), config.get("last_layers", 4),
                              config.get("gradient_checkpointing", True))
     builder = SequenceBuilder(tokenizer, model.vocab, config.get("max_text_tokens", 128),
-                              config.get("max_sequence_tokens", 1024))
+                              config.get("max_sequence_tokens", 1024), dynamic_object=model.object_encoder is not None)
     metadata = {"architecture": ARCHITECTURE, "stage": 1, "config": config, "codec_config": asdict(codecs.config),
                 "codec_sha256": digest_file(config["codecs"]), "support_sha256": support_hash,
                 "manifest_sha256": manifest_hash, "backbone_config": model.backbone.config.to_dict(),
@@ -192,6 +194,8 @@ def run(config, resume=None):
         metadata["validation_coordinate_frame"] = "human_canonical_v1"
     if paper_selection:
         metadata["object_to_human_protocol"] = OMOMO_PROTOCOL
+        metadata["object_to_human_coordinate_frame"] = "native"
+        metadata["hand_lock"] = LOCK_METHOD
     if old:
         for key in ("codec_sha256", "manifest_sha256", "support_sha256", "num_processes"):
             if old[key] != metadata[key]:
@@ -217,7 +221,8 @@ def run(config, resume=None):
             task_best.pop("text_to_hoi", None)
             task_best.pop("object_to_human", None)
             accelerator.print("Resetting affected validation best scores for canonical-frame evaluation", flush=True)
-        if paper_selection and old.get("object_to_human_protocol") != OMOMO_PROTOCOL:
+        if paper_selection and (old.get("object_to_human_protocol") != OMOMO_PROTOCOL
+                                or old.get("hand_lock") != LOCK_METHOD):
             best = float("inf")
             baseline.clear()
             task_best.pop("object_to_human", None)

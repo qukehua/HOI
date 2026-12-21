@@ -115,14 +115,13 @@ class PaperValidator:
                 for task, condition, prompt in evaluation_settings(mode, caption):
                     values, _ = complete(model, codecs, builder, batch, mode, prompt,
                                          seed + index * 1009 + (0 if condition == "with_text" else 17),
-                                         temperature=0., top_k=0, canonical_output=mode == "101")
+                                         temperature=0., top_k=0, geometry=self.geometry)
                     if task == "text_to_hoi":
                         predicted = {k: values[k][None] for k in MODALITIES}
                         predicted.update(valid_frames=valid, fps=batch["fps"])
                         figure_pairs.append((canonical, predicted))
                         continue
-                    reference = canonical if mode == "101" else batch
-                    target = {"human": reference["human"][:, :n], "object": reference["object"][:, :n],
+                    target = {"human": batch["human"][:, :n], "object": batch["object"][:, :n],
                               "surface_contact": batch["contact"][:, :n], "gender": batch["gender"],
                               "valid_frames": valid}
                     states = {k: values[k][None] for k in MODALITIES}

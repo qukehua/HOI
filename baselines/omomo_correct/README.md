@@ -59,8 +59,8 @@ python -m baselines.omomo_correct evaluate --stage1 runs/omomo_correct/stage1/la
 Use a new evaluation output directory each time. Keep the cache for the training
 reference features. The two EMA models generate one rollout per window, with no
 caption or GT hand input. Keep seed and batch size fixed for repeatability.
-The official 3 cm hand locking and tail correction are on by default. Use
-`--no-hand-processing` for an ablation. SMPL-X reconstruction uses the predicted
+The official 3 cm hand locking and tail correction always run.
+SMPL-X reconstruction uses the predicted
 pelvis and global rotations, neutral finger rotations and training-mean betas
 by observed gender. The model does not predict betas or finger articulation.
 

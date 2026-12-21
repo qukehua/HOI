@@ -19,6 +19,7 @@ from .body import digest_file
 from .checkpoint import codec_path, load_run, parent_path, read_metadata
 from .data import MotionDataset
 from .evaluation_protocol import OMOMO_PROTOCOL
+from .hand_lock import LOCK_METHOD
 from .motion_text import EvaluatorDataset, load_evaluator
 from .posttrain_dist import sync_adapter_cpu, trace
 from .stage1.validation_metrics import PaperValidator
@@ -92,6 +93,10 @@ def save(output, parent, base, cfg, layers, optimizer, step, world, tasks, score
     metadata = {k: base[k] for k in ("architecture", "config", "codec_config", "backbone_config",
                                       "manifest_sha256", "support_sha256", "codec_sha256")}
     metadata.update(stage=cfg["stage"], mode=cfg["mode"], lora=cfg["lora"], posttrain=cfg,
+                    hand_lock=LOCK_METHOD if cfg["mode"] == "101" else None,
+                    dynamic_object=("object_encoder" in layers or
+                                    base.get("dynamic_object", base["config"].get("dynamic_object", False))),
+                    adapter_object_encoder="object_encoder" in layers,
                     step=step, num_processes=world, parent=Path(os.path.relpath(parent, dest)).as_posix(),
                     parent_sha256=digest_file(parent / "metadata.json"), adapter_sha256=digest_file(dest / "adapter.pt"),
                     validation=tasks, best_val=min(best, score), object_to_human_protocol=OMOMO_PROTOCOL,
@@ -127,6 +132,8 @@ def _run(cfg, step_fn, source, output, resume, device, rank, world):
             raise ValueError("Resume requires a checkpoint from the same training stage")
         source = parent_path(resume, old)
         step, best = old["step"], old["best_val"]
+        if mode == "101" and old.get("hand_lock") != LOCK_METHOD:
+            best = float("inf")
         if ((old["posttrain"] | {"max_steps": cfg["max_steps"]}) != cfg or old["num_processes"] != world
                 or digest_file(resume / "adapter.pt") != old["adapter_sha256"]
                 or old["object_to_human_protocol"] != OMOMO_PROTOCOL or cfg["max_steps"] <= step
@@ -142,7 +149,14 @@ def _run(cfg, step_fn, source, output, resume, device, rank, world):
     seed_everything(cfg["seed"])
     torch.set_num_threads(cfg.get("cpu_threads", 4))
     model, builder, _ = load_run(source, device, cfg["dtype"])
-    layers = attach(model, **cfg["lora"])
+    # SFT trains D plus LoRA. RL freezes a learned D, or installs a zero residual
+    # on legacy parents so disabling the new branches recovers the reference.
+    train_encoder = mode == "101" and (stage == 2 or model.object_encoder is None)
+    if resume:
+        train_encoder = old.get("adapter_object_encoder", False)
+    stride = base["codec_config"]["stride"] if train_encoder else None
+    layers = attach(model, **cfg["lora"], object_stride=stride)
+    builder.dynamic_object = model.object_encoder is not None
     if resume:
         restore(layers, torch.load(resume / "adapter.pt", map_location="cpu", weights_only=True))
     if stage == 2 and cfg.get("gradient_checkpointing", False):
@@ -154,7 +168,7 @@ def _run(cfg, step_fn, source, output, resume, device, rank, world):
     cpu_sync = world > 1 and cfg.get("cpu_sync", False)
     policy = model
     if cpu_sync:
-        trace("broadcast initial LoRA weights via Gloo")
+        trace("broadcast initial trainable adapter weights via Gloo")
         sync_adapter_cpu(params, gradients=False)
     elif world > 1:
         policy = DistributedDataParallel(model, broadcast_buffers=False)
@@ -165,8 +179,13 @@ def _run(cfg, step_fn, source, output, resume, device, rank, world):
     train, validator = _datasets(base, cfg, device)
     if rank == 0:
         output.mkdir(parents=True, exist_ok=True)
-        write_json(output / "config.json", {"parent": str(source), **cfg})
+        write_json(output / "config.json", {"parent": str(source), **cfg,
+                                           "dynamic_object": builder.dynamic_object,
+                                           "adapter_object_encoder": train_encoder})
         print(f"Stage {stage} {mode}, parent {source}, trainable {sum(p.numel() for p in params):,}", flush=True)
+        if mode == "101":
+            print(f"Hand lock {LOCK_METHOD}, dynamic object encoder={builder.dynamic_object}, "
+                  f"train encoder={train_encoder}", flush=True)
     if world > 1:
         trace("waiting for dataset setup on all ranks")
         dist.barrier()

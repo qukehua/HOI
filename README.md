@@ -157,7 +157,9 @@ python -m tokenar_hoi.token_ar.train_evaluator --config config/evaluator_behave.
 
 Checkpoints land at `runs/token_ar/<dataset>/motion_text_evaluator/last.pt`.
 
-**VQ-VAE.** Each dataset uses three residual EMA tokenizers with temporal stride 2 (`gpus: 1`, `batch_size: 512`, `max_steps: 150000`). The per-modality update limits are set by `modality_steps` in each preset. The human loss also matches the scene-space pelvis position, its frame-to-frame displacement, and the frame-to-frame displacements of the other 21 body joints. The training and validation logs report these errors in cm or cm/frame. The supplied presets select `best.pt` by the validation geometry score.
+**VQ-VAE.** Each dataset uses three residual EMA tokenizers with temporal stride 2 (`gpus: 1`, `batch_size: 512`, `max_steps: 150000`). The per-modality update limits are set by `modality_steps` in each preset. The supplied presets select `best.pt` by the validation geometry score.
+
+The OMOMO preset retains pose, joint and pelvis position reconstruction. It sets the VQ velocity terms for all three branches, pelvis and joints to zero. Its new `hand_object_weight: 1.0` term measures left and right middle1 joint distances between reconstruction and GT in the observed object's local frame. A rigid transform preserves Euclidean distance. The extra object-specific supervision comes from `hand_contact_boost: 1.0`, which doubles a hand's weight when its GT distance to the mesh is below 5 cm. Weights are normalized over valid frames and hands per window. GT labels are cached in memory once for each train and validation sequence. The loss uses metres. The logs and geometry checkpoint score use the weighted error `human_hand_object_cm` in cm. Other datasets and Stage 3 rewards keep their original settings.
 
 ```bash
 conda activate tokenar
@@ -166,9 +168,9 @@ python -m tokenar_hoi.token_ar.vae.train --config config/vq_omomo.yaml
 python -m tokenar_hoi.token_ar.vae.train --config config/vq_grab.yaml
 ```
 
-Checkpoints are `runs/token_ar/<dataset>/vae12.1/{last,best}.pt`. Resume with `--resume` and that run's `last.pt`.
+The new OMOMO checkpoints are `runs/token_ar/omomo/vae_hand_v1/{last,best}.pt`. BEHAVE and GRAB use `runs/token_ar/<dataset>/vae12.1/{last,best}.pt`. Resume with `--resume` and the matching run's `last.pt`.
 
-**Backbone.** To use the new VQ in a fresh AR run, set `manifest` to the corresponding `*_correct_evaluator.jsonl`, `codecs` to `runs/token_ar/<dataset>/vae12.1/best.pt`, and `output` to a fresh run directory in your backbone config. Training is full-parameter on 4 GPUs.
+**Backbone.** The OMOMO 4B and 9B presets use `vae_hand_v1/best.pt` and new `*_tasks3_hand_v1` runs. An existing backbone and its adapters retain their own VQ codebook. Start a fresh Stage 1 for a new codebook. Training is full-parameter on 4 GPUs.
 
 ```bash
 conda activate tokenar
@@ -212,6 +214,19 @@ python -m tokenar_hoi.token_ar.benchmark \
 ```
 
 `benchmark` reports text-to-HOI, object-to-human, and human-to-object. Replace `behave` with `omomo` or `grab` for the other datasets once the corresponding backbone checkpoint exists. `--output` must be a new directory. Metrics are written to `summary.json`.
+
+### Optional hand locking on mode 101
+
+Both `benchmark` and `sample` accept `--hand-lock` with existing checkpoints. Qwen sees discrete object trajectory codes and a static shape prefix. The postprocessor uses the original continuous object poses. After decoding and any optional refinement, each predicted hand that comes within 3 cm of a mesh vertex keeps its first grasp target in object coordinates until that window ends. Shoulder and elbow inverse kinematics move the actual SMPL pose, limiting unreachable targets to arm length. This may prolong a grasp through a natural release. No GT hand positions, tail correction or changes to the 5 cm scoring rule are involved. Training validation is unchanged.
+
+```bash
+RL=runs/omomo_sft_rl_v2/stage3/fine
+BEST=$(python -c "import json; print(json.load(open('$RL/best.json'))['checkpoint'])")
+python -m tokenar_hoi.token_ar.benchmark --checkpoint "$RL/$BEST" --modes 101 \
+  --split test --device cuda:0 --hand-lock --output runs/omomo_test_rl_lock
+```
+
+In `summary.json`, compare `hand_lock.before` against `tasks.object_to_human` for each text condition. `hand_lock.counts` reports trigger and reach statistics. Each line in `per_clip.jsonl` records the original scores and first hit frames. The sample archive includes `before_hand_lock_human_params`, hand lock metadata and the corrected pose and joints. The contact tokens and offsets remain the model predictions.
 
 Decoded contact distances are binarized with validation-calibrated thresholds of 4.10 cm for BEHAVE, 4.60 cm for GRAB, and 3.75 cm for OMOMO. Sampling exports the applied threshold and binary mask alongside the continuous offsets. Ground-truth contact labels and geometry-based contact metrics use the 5 cm definition.
 

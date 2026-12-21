@@ -6,9 +6,9 @@ seed: 42
 cpu_threads: 4
 window: 120
 stride: 60
-output: runs/token_ar/omomo/qwen35_9b_tasks3
-# VQ vae12.1 best.pt. A changed codebook cannot resume an old AR run.
-codecs: runs/token_ar/omomo/vae12.1/best.pt
+output: runs/token_ar/omomo/qwen35_9b_tasks3_hand_v1
+# Keep the previous backbone with its original codebook.
+codecs: runs/token_ar/omomo/vae_hand_v1/best.pt
 # Local snapshot of Qwen/Qwen3.5-9B-Base @ 68c46c4b3498877f3ef123c856ecfde50c39f404.
 # Official Qwen3.5 has no 8B checkpoint. 9B-Base is the next dense base for the size ablation.
 backbone: data/pretrained/Qwen3.5-9B-Base
@@ -46,5 +46,5 @@ attention_backend: sdpa
 sync_each_batch: true
 use_swanlab: true
 swanlab_project: HOI
-swanlab_run_name: omomo_qwen35_9b_tasks3
+swanlab_run_name: omomo_qwen35_9b_tasks3_hand_v1
 swanlab_mode: online

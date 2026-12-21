@@ -6,9 +6,9 @@ seed: 42
 cpu_threads: 4
 window: 120
 stride: 60
-output: runs/token_ar/omomo/qwen35_4b_tasks3
-# VQ vae12.1 best.pt. A changed codebook cannot resume an old AR run.
-codecs: runs/token_ar/omomo/vae12.1/best.pt
+output: runs/token_ar/omomo/qwen35_4b_tasks3_hand_v1
+# Keep the previous backbone with its original codebook.
+codecs: runs/token_ar/omomo/vae_hand_v1/best.pt
 # Local snapshot of Qwen/Qwen3.5-4B-Base @ 1001bb4d826a52d1f399e183466143f4da7b741b
 backbone: data/pretrained/Qwen3.5-4B-Base
 load_dtype: float32
@@ -45,5 +45,5 @@ attention_backend: sdpa
 sync_each_batch: true
 use_swanlab: true
 swanlab_project: HOI
-swanlab_run_name: omomo_qwen35_4b_tasks3
+swanlab_run_name: omomo_qwen35_4b_tasks3_hand_v1
 swanlab_mode: online

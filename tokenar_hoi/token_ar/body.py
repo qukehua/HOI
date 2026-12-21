@@ -97,8 +97,8 @@ class SelectedBody(nn.Module):
     def root_rest(self, beta):
         return self.joint_template[0] + torch.einsum("...k,ck->...c", beta, self.joint_shape_dirs[0])
 
-    def scene_body_joints(self, human, anchor=None):
-        """Decode the 22 body joints in scene coordinates without skinning vertices."""
+    def scene_body_joints(self, human, anchor=None, *, include_hands=False):
+        """Decode body22 and optionally both middle1 joints without skinning vertices."""
         from smplx.lbs import batch_rigid_transform
 
         beta, pose, translation = split_human(human, self.dataset)
@@ -108,10 +108,18 @@ class SelectedBody(nn.Module):
             translation = translation @ inverse.transpose(-1, -2) + anchor["origin"][:, None]
             root = inverse[:, None, None] @ rotation[..., :1, :, :]
             rotation = torch.cat((root, rotation[..., 1:, :, :]), dim=-3)
-        rest = self.joint_template[:22] + torch.einsum("btk,jck->btjc", beta, self.joint_shape_dirs[:22])
-        joints, _ = batch_rigid_transform(rotation.reshape(-1, 22, 3, 3), rest.reshape(-1, 22, 3),
-                                           self.parents[:22], dtype=human.dtype)
-        return joints.reshape(*human.shape[:-1], 22, 3) + translation[..., None, :]
+        indices = slice(22)
+        if include_hands:
+            # middle1 is a direct child of the wrist. Its own rotation cannot move its origin.
+            native = canonical_joint_indices(self.dataset)
+            indices = [*range(22), native[25], native[40]]
+            identity = torch.eye(3, device=human.device, dtype=human.dtype)
+            rotation = torch.cat((rotation, identity.expand(*human.shape[:-1], 2, 3, 3)), dim=-3)
+        rest = self.joint_template[indices] + torch.einsum("btk,jck->btjc", beta, self.joint_shape_dirs[indices])
+        count = rotation.shape[-3]
+        joints, _ = batch_rigid_transform(rotation.reshape(-1, count, 3, 3), rest.reshape(-1, count, 3),
+                                           self.parents[indices], dtype=human.dtype)
+        return joints.reshape(*human.shape[:-1], count, 3) + translation[..., None, :]
 
 
 class BodyGeometry(nn.Module):
@@ -140,17 +148,17 @@ class BodyGeometry(nn.Module):
             raise ValueError("Only source male/female assets are configured")
         return vertices, joints
 
-    def scene_body_joints(self, human, gender, anchor=None):
+    def scene_body_joints(self, human, gender, anchor=None, *, include_hands=False):
         if human.ndim != 3 or gender.shape != human.shape[:1]:
             raise ValueError("Body decode expects human[B,T,D] and gender[B]")
         if not ((gender == 0) | (gender == 1)).all():
             raise ValueError("Only source male/female assets are configured")
-        joints = human.new_zeros((*human.shape[:2], 22, 3))
+        joints = human.new_zeros((*human.shape[:2], 24 if include_hands else 22, 3))
         for value, name in ((0, "female"), (1, "male")):
             index = (gender == value).nonzero().flatten()
             if len(index):
                 group_anchor = None if anchor is None else {key: value[index] for key, value in anchor.items()}
-                result = self.layers[name].scene_body_joints(human[index], group_anchor)
+                result = self.layers[name].scene_body_joints(human[index], group_anchor, include_hands=include_hands)
                 joints = joints.index_copy(0, index, result)
         return joints
 

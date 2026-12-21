@@ -6,7 +6,7 @@ seed: 42
 cpu_threads: 4
 window: 120
 stride: 60
-output: runs/token_ar/omomo/vae12.1
+output: runs/token_ar/omomo/vae_hand_v1
 device: cuda:0
 gpus: 1
 batch_size: 512
@@ -25,7 +25,7 @@ validation_batches: 16
 log_every: 20
 use_swanlab: true
 swanlab_project: HOI
-swanlab_run_name: omomo_vae12.1
+swanlab_run_name: omomo_vae_hand_v1
 swanlab_mode: online
 codec:
   canonical_scene: true
@@ -40,8 +40,10 @@ codec:
   ema_reset_threshold: 1.0
   stride: 2
   commitment_weight: 0.02
-  velocity_weight: 0.5
+  velocity_weight: 0.0
   joint_weight: 0.5
   pelvis_position_weight: 0.5
-  pelvis_velocity_weight: 1.0
-  joint_velocity_weight: 1.0
+  pelvis_velocity_weight: 0.0
+  joint_velocity_weight: 0.0
+  hand_object_weight: 1.0
+  hand_contact_boost: 1.0  # GT hand contact < 5 cm gets 2x weight

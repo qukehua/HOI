@@ -9,7 +9,7 @@ import yaml
 
 from ...runtime import move_batch, save_checkpoint, seed_everything, write_json
 from .. import ARCHITECTURE
-from ..body import digest_file
+from ..body import BodyGeometry, digest_file
 from .codecs import CodecBundle, CodecConfig, codec_payload
 from ..data import MotionDataset
 
@@ -58,6 +58,17 @@ _MUTABLE = {
     "swanlab_project", "swanlab_run_name", "swanlab_mode", "swanlab_workspace",
     "swanlab_id", "swanlab_resume", "swanlab_api_key",
 }
+
+
+def prepare_geometry(model, config, train, val, device):
+    # Keep the frozen body model out of the VQ state_dict.
+    geometry = BodyGeometry(config["dataset"], config["contact_support"],
+                            config.get("body_models", "data/smplx_models")).to(device)
+    model.scene_geometry = [geometry]
+    if model.config.hand_contact_boost:
+        for dataset in (train, val):
+            print(f"Preparing {dataset.split} hand contact labels", flush=True)
+            dataset.prepare_hand_contacts(geometry, device)
 
 
 @torch.no_grad()
@@ -111,6 +122,8 @@ def run(config, resume=None):
     model.fit_normalization(train)
     device = torch.device(config.get("device", "cuda"))
     model.to(device)
+    if cfg.hand_object_weight:
+        prepare_geometry(model, config, train, val, device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.get("learning_rate", 2e-4))
     metadata = {"support_sha256": support_hash, "manifest_sha256": digest_file(config["manifest"]),
                 "contact_threshold": .5, "config": config}
@@ -153,7 +166,8 @@ def _train(config, model, optimizer, train, device, output, validation, metadata
             model.train()
             batch = move_batch(batch, device)
             optimizer.zero_grad(set_to_none=True)
-            loss, stats = model.loss(batch)
+            geometry = model.scene_geometry[0] if getattr(model, "scene_geometry", None) else None
+            loss, stats = model.loss(batch, geometry=geometry)
             if not torch.isfinite(loss):
                 raise FloatingPointError("Non-finite VQ loss")
             loss.backward()

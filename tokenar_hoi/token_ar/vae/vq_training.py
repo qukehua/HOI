@@ -10,7 +10,7 @@ from torch.utils.data import DataLoader
 
 from ...runtime import move_batch, save_checkpoint, seed_everything, write_json
 from .. import MODALITIES
-from ..body import BodyGeometry, digest_file
+from ..body import digest_file
 from .codecs import CodecBundle, CodecConfig, codec_payload
 from ..data import MotionDataset
 
@@ -45,7 +45,8 @@ def _selection_score(report):
     missing = [key for key in required if key not in report]
     if missing:
         raise ValueError(f"Geometry selection needs {missing}")
-    return (report["human_joint_cm"] + report["object_trans_cm"] + report["object_rot_deg"]
+    return (report["human_joint_cm"] + report.get("human_hand_object_cm", 0.)
+            + report["object_trans_cm"] + report["object_rot_deg"]
             + 100. * (1. - report["contact_f1"]))
 
 
@@ -106,7 +107,7 @@ def run_independent(config, resume=None):
 
 
 def _run_independent(config, resume=None):
-    from .train import _MUTABLE, finish_swanlab, init_swanlab, log_swanlab, validate_report
+    from .train import _MUTABLE, finish_swanlab, init_swanlab, log_swanlab, prepare_geometry, validate_report
     budgets = config["modality_steps"]
     if set(budgets) != set(MODALITIES) or any(type(v) is not int or v < 1 for v in budgets.values()):
         raise ValueError("modality_steps must supply positive integer budgets for human/object/contact")
@@ -137,9 +138,7 @@ def _run_independent(config, resume=None):
             dist.broadcast(module.mean, src=0)
             dist.broadcast(module.std, src=0)
     if cfg.canonical_scene:
-        # A list is not registered as a submodule, so the body model stays out of the checkpoint.
-        model.scene_geometry = [BodyGeometry(config["dataset"], config["contact_support"],
-                                             config.get("body_models", "data/smplx_models")).to(device)]
+        prepare_geometry(model, config, train, val, device)
     optimizers = {k: torch.optim.AdamW([p for p in v.parameters() if p.requires_grad],
                                       lr=config.get("learning_rate", 2e-4),
                                       weight_decay=config.get("weight_decay", 0.)) for k, v in model.models.items()}
@@ -246,7 +245,9 @@ def _run_independent(config, resume=None):
                     loss, detail = module.loss(view[key], view["valid_frames"],
                                                gender=view["gender"] if key == "human" else None,
                                                geometry=geometry if key == "human" else None,
-                                               anchor=anchor if key == "human" else None)
+                                               anchor=anchor if key == "human" else None,
+                                               object_pose=batch["object"] if key == "human" else None,
+                                               hand_contact=batch.get("hand_contact") if key == "human" else None)
                     if not torch.isfinite(loss):
                         raise FloatingPointError(f"Nonfinite {key} VQ loss")
                     loss.backward()
@@ -336,7 +337,7 @@ def _run_independent(config, resume=None):
                                        views={name: {key: item[key] for key in
                                                      ("FID", "R_Precision", "Diversity", "Diversity_real")}
                                               for name, item in figure["views"].items()})
-                        for key in ("human_pelvis_position_cm", "human_pelvis_velocity_cm_per_frame",
+                        for key in ("human_hand_object_cm", "human_pelvis_position_cm", "human_pelvis_velocity_cm_per_frame",
                                     "human_joint_velocity_cm_per_frame"):
                             if key in report:
                                 row[key] = report[key]

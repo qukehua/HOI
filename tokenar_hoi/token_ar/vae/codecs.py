@@ -30,6 +30,8 @@ class CodecConfig:
     pelvis_position_weight: float = 0.
     pelvis_velocity_weight: float = 0.
     joint_velocity_weight: float = 0.
+    hand_object_weight: float = 0.
+    hand_contact_boost: float = 0.
     network: str = "legacy"
     quantizer: str = "gradient"
     depth: int = 3
@@ -59,6 +61,13 @@ class CodecConfig:
             raise ValueError("Human trajectory loss weights must be finite and nonnegative")
         if any(self.trajectory_weights) and not self.canonical_scene:
             raise ValueError("Human trajectory losses require canonical scene training")
+        if any(not math.isfinite(w) or w < 0 for w in (self.velocity_weight, self.hand_object_weight,
+                                                        self.hand_contact_boost)):
+            raise ValueError("Hand/object and velocity weights must be finite and nonnegative")
+        if self.hand_object_weight and not self.canonical_scene:
+            raise ValueError("Hand/object supervision requires canonical scene training")
+        if self.hand_contact_boost and not self.hand_object_weight:
+            raise ValueError("hand_contact_boost requires hand_object_weight")
 
     @property
     def trajectory_weights(self):
@@ -146,9 +155,10 @@ class MotionVQVAE(nn.Module):
         value = self._decode(self.codebook(indices), length)
         return project_contact_offset(value) if self.contact else value
 
-    def loss(self, values, valid, gender=None, geometry=None, anchor=None):
+    def loss(self, values, valid, gender=None, geometry=None, anchor=None, object_pose=None, hand_contact=None):
         if self.config.network == "residual" or self.config.quantizer == "ema":
-            return self._grouped_loss(values, valid, gender=gender, geometry=geometry, anchor=anchor)
+            return self._grouped_loss(values, valid, gender=gender, geometry=geometry, anchor=anchor,
+                                      object_pose=object_pose, hand_contact=hand_contact)
         if self.config.canonical_scene:
             raise ValueError("Canonical scene training uses the residual EMA tokenizer")
         latent = [self._latent(x[:n]) for x, n in zip(values, valid_lengths(valid))]
@@ -170,11 +180,11 @@ class MotionVQVAE(nn.Module):
             target = x[:n]
             if self.contact:
                 rec.append(self._contact_reconstruction(pred[None], target[None])[0])
-                if n > 1:
+                if self.config.velocity_weight and n > 1:
                     velocity.append(self._contact_velocity(pred[None], target[None])[0])
             else:
                 rec.append(((pred - target) / self.std).square().mean())
-                if n > 1:
+                if self.config.velocity_weight and n > 1:
                     velocity.append(((pred.diff(dim=0) - target.diff(dim=0)) / self.std).square().mean())
         reconstruction, vq = torch.stack(rec).mean(), torch.stack(quant).mean()
         vel = torch.stack(velocity).mean() if velocity else reconstruction * 0
@@ -213,7 +223,7 @@ class MotionVQVAE(nn.Module):
         start = beta_count(self.config.dataset)
         pred, target = normalized_pred[..., start:], normalized_target[..., start:]
         reconstruction = F.smooth_l1_loss(pred, target, reduction="none").mean((1, 2))
-        if pred.shape[1] > 1:
+        if self.config.velocity_weight and pred.shape[1] > 1:
             velocity = F.smooth_l1_loss(pred.diff(dim=1), target.diff(dim=1), reduction="none").mean((1, 2))
         else:
             velocity = reconstruction.new_zeros(reconstruction.shape)
@@ -231,20 +241,38 @@ class MotionVQVAE(nn.Module):
         truth = truth - truth[..., :1, :]
         return (predicted - truth).abs().mean((1, 2, 3))
 
-    def _human_trajectory_losses(self, pred, target, gender, geometry, anchor):
-        """Pelvis error in meters and adjacent-frame joint velocity errors in meters/frame."""
-        predicted = geometry.scene_body_joints(pred, gender, anchor)
+    def _hand_object_loss(self, predicted, truth, obj, contact):
+        """Mean distance in observed object coordinates, weighted separately per hand."""
+        rotation = rotation6d_to_matrix(obj[..., 3:])
+        center = obj[..., None, :3]
+        local = (predicted - center) @ rotation
+        reference = (truth - center) @ rotation
+        error = (local - reference).norm(dim=-1)
+        if not self.config.hand_contact_boost:
+            return error.mean((1, 2))
+        weight = 1 + self.config.hand_contact_boost * contact.to(error.dtype)
+        return (error * weight).sum((1, 2)) / weight.sum((1, 2))
+
+    def _human_trajectory_losses(self, pred, target, gender, geometry, anchor, object_pose, hand_contact):
+        """Scene-frame body and hand supervision. The object input is in the native frame."""
+        hands = bool(self.config.hand_object_weight)
+        predicted = geometry.scene_body_joints(pred, gender, anchor, include_hands=hands)
         with torch.no_grad():
-            truth = geometry.scene_body_joints(target, gender, anchor)
-        error = predicted - truth
-        pelvis_position = error[..., 0, :].norm(dim=-1).mean(1)
-        if error.shape[1] == 1:
-            zeros = torch.zeros_like(pelvis_position)
-            return pelvis_position, zeros, zeros
-        velocity_error = error.diff(dim=1).norm(dim=-1)
-        pelvis_velocity = velocity_error[..., 0].mean(1)
-        joint_velocity = velocity_error[..., 1:].mean((1, 2))
-        return pelvis_position, pelvis_velocity, joint_velocity
+            truth = geometry.scene_body_joints(target, gender, anchor, include_hands=hands)
+        error = predicted[..., :22, :] - truth[..., :22, :]
+        losses = {"pelvis_position_cm": error[..., 0, :].norm(dim=-1).mean(1)}
+        if self.config.pelvis_velocity_weight or self.config.joint_velocity_weight:
+            if error.shape[1] > 1:
+                speed = error.diff(dim=1).norm(dim=-1)
+                losses["pelvis_velocity_cm_per_frame"] = speed[..., 0].mean(1)
+                losses["joint_velocity_cm_per_frame"] = speed[..., 1:].mean((1, 2))
+            else:
+                zeros = error.new_zeros(len(pred))
+                losses.update(pelvis_velocity_cm_per_frame=zeros, joint_velocity_cm_per_frame=zeros)
+        if hands:
+            losses["hand_object_cm"] = self._hand_object_loss(
+                predicted[..., -2:, :], truth[..., -2:, :], object_pose, hand_contact)
+        return losses
 
     @torch.no_grad()
     def _human_readout(self, pred, target, gender, geometry):
@@ -265,7 +293,7 @@ class MotionVQVAE(nn.Module):
 
     def _scene_errors(self, pred, target):
         """Object reconstruction: rotation angle plus translation, with one velocity term."""
-        if pred.shape[1] > 1:
+        if self.config.velocity_weight and pred.shape[1] > 1:
             pred_translation_delta = pred[..., :3].diff(dim=1)
             target_translation_delta = target[..., :3].diff(dim=1)
             speed = (pred_translation_delta - target_translation_delta).norm(dim=-1).mean(1)
@@ -277,12 +305,18 @@ class MotionVQVAE(nn.Module):
         extra = {"rot_deg": torch.rad2deg(angle.mean()), "trans_cm": translation.mean() * 100}
         return angle + translation, speed, extra
 
-    def _grouped_loss(self, values, valid, gender=None, geometry=None, anchor=None):
+    def _grouped_loss(self, values, valid, gender=None, geometry=None, anchor=None,
+                      object_pose=None, hand_contact=None):
         # Group by exact valid length: convolutions never see padded frames. Full windows
         # share one batched convolution instead of 128 separate forward graphs.
-        supervise_trajectory = self.role == "human" and any(self.config.trajectory_weights)
+        hands = self.role == "human" and bool(self.config.hand_object_weight)
+        supervise_trajectory = hands or (self.role == "human" and any(self.config.trajectory_weights))
         if supervise_trajectory and (gender is None or geometry is None):
             raise ValueError("Human trajectory supervision needs body geometry and gender")
+        if hands and (anchor is None or object_pose is None or object_pose.shape != (*valid.shape, 9)):
+            raise ValueError("Hand loss needs the scene anchor and observed object trajectory [B,T,9]")
+        if hands and self.config.hand_contact_boost and (hand_contact is None or hand_contact.shape != (*valid.shape, 2)):
+            raise ValueError("Contact weighting needs per-hand GT labels [B,T,2]")
         lengths = valid_lengths(valid)
         groups = []
         for n in sorted(set(lengths)):
@@ -329,7 +363,7 @@ class MotionVQVAE(nn.Module):
             if self.contact:
                 restored = pred * self.std + self.mean
                 rec.append(self._contact_reconstruction(restored, target))
-                if n > 1:
+                if self.config.velocity_weight and n > 1:
                     velocity.append(self._contact_velocity(restored, target))
                 predicted, positive = contact_active(restored), contact_active(target)
                 contact_counts.append(((predicted & positive).sum(), (predicted & ~positive).sum(),
@@ -347,7 +381,10 @@ class MotionVQVAE(nn.Module):
                 extras[-1]["joint_loss"] = joint.mean().detach()
                 if supervise_trajectory:
                     group_anchor = None if anchor is None else {key: value[index] for key, value in anchor.items()}
-                    trajectory.append(self._human_trajectory_losses(restored, target, gender_group, geometry, group_anchor))
+                    trajectory.append(self._human_trajectory_losses(
+                        restored, target, gender_group, geometry, group_anchor,
+                        object_pose[index, :n] if hands else None,
+                        hand_contact[index, :n] if hands and hand_contact is not None else None))
             elif self.config.canonical_scene and self.role == "object":
                 restored = pred * self.std + self.mean
                 term, speed, extra = self._scene_errors(restored, target)
@@ -357,7 +394,7 @@ class MotionVQVAE(nn.Module):
             else:
                 pred = pred * self.std + self.mean
                 rec.append(((pred - target) / self.std).square().mean((1, 2)))
-                if n > 1:
+                if self.config.velocity_weight and n > 1:
                     velocity.append(((pred.diff(dim=1) - target.diff(dim=1)) / self.std).square().mean((1, 2)))
         reconstruction, vq = torch.cat(rec).mean(), torch.cat(quant).mean()
         vel = torch.cat(velocity).mean() if velocity else reconstruction * 0
@@ -374,10 +411,13 @@ class MotionVQVAE(nn.Module):
         detail = {"reconstruction": reconstruction, "vq": vq, "velocity": vel,
                   "perplexity": perplexity, "resets": loss.new_tensor(resets)}
         if trajectory:
-            names = ("pelvis_position_cm", "pelvis_velocity_cm_per_frame", "joint_velocity_cm_per_frame")
-            for name, weight, per_group in zip(names, self.config.trajectory_weights, zip(*trajectory)):
-                value = torch.cat(per_group).mean()
-                loss = loss + weight * value
+            weights = dict(pelvis_position_cm=self.config.pelvis_position_weight,
+                           pelvis_velocity_cm_per_frame=self.config.pelvis_velocity_weight,
+                           joint_velocity_cm_per_frame=self.config.joint_velocity_weight,
+                           hand_object_cm=self.config.hand_object_weight)
+            for name in trajectory[0]:
+                value = torch.cat([part[name] for part in trajectory]).mean()
+                loss = loss + weights[name] * value
                 detail[name] = value.detach() * 100
         if extras:
             for key in extras[0]:
@@ -489,7 +529,9 @@ class CodecBundle(nn.Module):
             gender = view["gender"] if key == "human" and "gender" in view else None
             value, detail = self.models[key].loss(view[key], view["valid_frames"], gender=gender,
                                                    geometry=geometry if key == "human" else None,
-                                                   anchor=anchor if key == "human" else None)
+                                                   anchor=anchor if key == "human" else None,
+                                                   object_pose=batch["object"] if key == "human" else None,
+                                                   hand_contact=batch.get("hand_contact") if key == "human" else None)
             total = total + value
             stats.update({key + "_" + k: float(v.detach()) for k, v in detail.items()})
         return total, stats

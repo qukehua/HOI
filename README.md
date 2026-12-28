@@ -91,14 +91,14 @@ python -m tokenar_hoi.token_ar.pipeline --route 123 --dataset omomo --size 4b --
 python -m tokenar_hoi.token_ar.pipeline --route 13  --dataset omomo --size 4b --mode 101
 ```
 
-All four routes start with VQ. The digits select which stages follow it. The launcher reuses configured VQ and evaluator weights if present and trains missing ones. Stage 1 uses the existing four-GPU FSDP preset and dataset-specific output directory. Choose `--size 9b` for the larger backbone. For an existing D4 Stage 1 run pass `--source` to skip all preceding training. The source metadata determines dataset and backbone. A run directory selects its task-specific best checkpoint, falling back to `best.json`. A complete checkpoint directory pins a specific step.
+All four routes start with VQ. The digits select which stages follow it. The launcher reuses configured VQ and evaluator weights if present and trains missing ones. Stage 1 uses the existing four-GPU FSDP preset and dataset-specific output directory. Choose `--size 9b` for the larger backbone. For an existing aligned Stage 1 run pass `--source` to skip all preceding training. The source metadata determines dataset and backbone. A run directory selects its task-specific best checkpoint, falling back to `best.json`. A complete checkpoint directory pins a specific step.
 
-### Continue from a D4 checkpoint
+### Continue from an aligned checkpoint
 
 ```bash
-python -m tokenar_hoi.token_ar.pipeline --route 12 --mode 101 --source runs/token_ar/omomo/qwen35_4b_tasks3_d4 --output runs/omomo_sft
+python -m tokenar_hoi.token_ar.pipeline --route 12 --mode 101 --source runs/token_ar/omomo/qwen35_4b_tasks3_aligned --output runs/omomo_sft
 python -m tokenar_hoi.token_ar.pipeline --route 123 --mode 101 --source runs/omomo_sft/stage2 --output runs/omomo_sft_rl --variant all
-python -m tokenar_hoi.token_ar.pipeline --route 13 --mode 101 --source runs/token_ar/omomo/qwen35_4b_tasks3_d4 --output runs/omomo_rl --variant all
+python -m tokenar_hoi.token_ar.pipeline --route 13 --mode 101 --source runs/token_ar/omomo/qwen35_4b_tasks3_aligned --output runs/omomo_rl --variant all
 ```
 
 `--mode 111` requires captions, `101` uses the Stage 1 object conditioning with optional text, and `011` omits text. Train each task independently. For `101`, set `text_dropout` to 0 for object plus text on captioned windows, 1 for object alone or 0.5 for both. Validation reports both conditions. The frozen parent includes motion embeddings, geometry encoder, head, VQ and any prior adapter. Stage 2 trains the selected low-rank projections and also updates the continuous frame encoder for mode 101. Stage 3 freezes the frame encoder and trains a fresh LoRA. The default rank and alpha are 32 each.
@@ -130,7 +130,7 @@ With `--cpu-sync`, Stage 3 keeps the model on each GPU and uses CPU Gloo for bar
 | `phase` | Adds phase-specific scores, with one advantage per sequence | Phase awareness vs base |
 | `fine` | Same scalar reward as phase, with 60% local and 40% sequence advantage | Credit assignment vs phase |
 
-Training GT hand distances define phases separately for each hand at 5 cm. Approach rewards closing the gap, contact rewards reaching the object, hold rewards following the reference hand velocity in object coordinates, and release rewards separation. Free frames penalize spurious contact. The transition horizon defaults to 0.25 seconds. Geometry uses nearest mesh vertices and the existing 690 contact supports. These are paired kinematic rewards, with no physics simulator or penetration guarantee. GT phase labels are only used in training. In `fine`, frame scores are pooled by VQ stride, smoothed over adjacent bins and assigned in interleaved H/O/C order. Each generated modality has a separate score plus shared interaction terms. This is a local credit heuristic.
+Training GT hand distances define phases separately for each hand at 5 cm. Approach rewards closing the gap, contact rewards reaching the object, hold rewards following the reference hand velocity in object coordinates, and release rewards separation. Free frames penalize spurious contact. The transition horizon defaults to 0.25 seconds. Geometry uses nearest mesh vertices and the existing 690 contact supports. These are paired kinematic rewards, with no physics simulator or penetration guarantee. GT phase labels are only used in training. In `fine`, frame scores are pooled by VQ stride, smoothed over adjacent bins and assigned in generation order (C,H for 101, H,O,C for 111 and O,C for 011). Each generated modality has a separate score plus shared interaction terms. This is a local credit heuristic.
 
 Each run logs the initial parent validation and subsequent greedy rollouts to `metrics.jsonl`. The launcher writes `stage3/comparison.json` with final-step validation metrics and signed differences between adjacent variants. For errors a negative delta is better. Verify gains on the test split using the same protocol and data for all runs. The per-task best checkpoint follows the Stage 1 primary metric, independent of training rewards.
 
@@ -170,7 +170,7 @@ python -m tokenar_hoi.token_ar.vae.train --config config/vq_grab.yaml
 
 The new OMOMO checkpoints are `runs/token_ar/omomo/vae_hand_v1/{last,best}.pt`. BEHAVE and GRAB use `runs/token_ar/<dataset>/vae12.1/{last,best}.pt`. Resume with `--resume` and the matching run's `last.pt`.
 
-**Backbone.** The supplied 4B and 9B presets enable dynamic object conditioning in new `*_tasks3_d4` runs. The OMOMO presets use `vae_hand_v1/best.pt`. To use another compatible VQ checkpoint, pass `--codecs PATH` to the pipeline or Stage 1, including on resume if the preset differs. Start a fresh Stage 1 for a new codebook. Training is full-parameter on 4 GPUs.
+**Backbone.** The supplied 4B and 9B presets enable dynamic object conditioning in new `*_tasks3_aligned` runs. The OMOMO presets use `vae_hand_v1/best.pt`. To use another compatible VQ checkpoint, pass `--codecs PATH` to the pipeline or Stage 1, including on resume if the preset differs. Start a fresh Stage 1 for a new codebook. Training is full-parameter on 4 GPUs.
 
 ```bash
 conda activate tokenar
@@ -206,7 +206,7 @@ python -m tokenar_hoi.token_ar.vae.evaluate \
   --output runs/eval_behave_vq
 
 python -m tokenar_hoi.token_ar.benchmark \
-  --checkpoint runs/token_ar/behave/qwen35_4b_tasks3_d4/checkpoint-XXXXXXX \
+  --checkpoint runs/token_ar/behave/qwen35_4b_tasks3_aligned/checkpoint-XXXXXXX \
   --motion-text-evaluator runs/token_ar/behave/motion_text_evaluator/last.pt \
   --split test --temperature 0 \
   --device cuda:0 --dtype bfloat16 \
@@ -215,13 +215,27 @@ python -m tokenar_hoi.token_ar.benchmark \
 
 `benchmark` reports text-to-HOI, object-to-human, and human-to-object. Replace `behave` with `omomo` or `grab` for the other datasets once the corresponding backbone checkpoint exists. `--output` must be a new directory. Metrics are written to `summary.json`.
 
-### D4 and hand locking for mode 101
+### Temporal alignment and contact-first generation for mode 101
 
-Stage 1 starts from the original Qwen3.5 Base weights. It jointly trains Qwen, motion embeddings, prediction head, static geometry and the full-rate continuous encoder on all three tasks. D4 uses the input layout `d4_frame_tokens_v1`. Older HOI backbone and adapter checkpoints are incompatible. The VQ format is unchanged.
+Stage 1 starts from the original Qwen3.5 Base weights. It jointly trains Qwen, motion embeddings, prediction head, static geometry and the full-rate continuous encoder on all three tasks. Use the `aligned_contact_first_v1` presets for new training. The target order and prediction head changed, so D4 backbone and adapter checkpoints cannot be resumed with this version. The VQ format is unchanged.
 
 For each observed frame the encoder takes translation, 6D rotation, moving centroid and 1,024 nearest-vertex displacement vectors on a scene-aligned basis around the centroid. Its temporal convolution preserves frame rate. Each encoded frame occupies a dedicated Qwen input position. At stride 2 the object prefix follows the order `code0 frame0 frame1 code1 frame2 frame3 ...`. The final bin contains only valid frames. A 120-frame clip uses 60 discrete object codes plus 120 continuous embeddings. The static shape prefix remains available to all tasks. Only mode 101 receives these frame positions, which are excluded from the target loss.
 
-The following command reuses a compatible OMOMO VQ and starts a fresh full-parameter Stage 1 in `runs/token_ar/omomo/qwen35_4b_tasks3_d4`. It then runs 101 SFT from the best object-to-human checkpoint and fine-grained GRPO from the best SFT checkpoint. Omit `--codecs` to use or train the preset's `vae_hand_v1/best.pt`. The launcher accepts either `--codecs` for fresh training or `--source` for continuing from a D4 model.
+For a stride of two, the target sequence is `C0 H0 C1 H1 ...`. A four-head cross-attention layer reads the frame features before temporal convolution. The two predictions in bin t can attend locally only to frames 2t and 2t+1. The final bin masks missing frames. Qwen also retains global access to the entire observed trajectory. The local layer scores candidates in the requested codebook and combines its scores with the Qwen logits.
+
+The model first predicts contact C_t. It then uses C_t both in the attention query and in the scoring of human candidates H_t. Teacher forcing uses the shifted contact token. Generation uses the sampled contact and GRPO replays the same sampled actions. Contact supplies a learned constraint on human token probabilities. It does not guarantee physical contact. Human and contact VQ decoders and the 3 cm hand lock are unchanged. Stage 2 for mode 101 updates the local head together with the frame encoder and LoRA. Stage 3 freezes both the frame encoder and local head.
+
+To train Stage 1 only, run this command from the project root.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 accelerate launch \
+  --config_file config/accelerate_qwen35_4gpu.yaml \
+  --module tokenar_hoi.token_ar.stage1.train \
+  --config config/qwen35_4b_omomo.yaml \
+  --codecs runs/token_ar/omomo/vae12.1/best.pt
+```
+
+The following command reuses a compatible OMOMO VQ and starts a fresh full-parameter Stage 1 in `runs/token_ar/omomo/qwen35_4b_tasks3_aligned`. It then runs 101 SFT from the best object-to-human checkpoint and fine-grained GRPO from the best SFT checkpoint. Omit `--codecs` to use or train the preset's `vae_hand_v1/best.pt`. The launcher accepts either `--codecs` for fresh training or `--source` for continuing from an aligned model.
 
 All mode 101 predictions use hand locking, including validation, RL rewards, sampling and benchmark. When a predicted hand first comes within 3 cm of a mesh vertex, shoulder and elbow inverse kinematics follow its grasp target in object coordinates until the window ends, up to arm reach. This can prolong a grasp through a natural release. No GT hand positions are used to lock a grasp. The scoring threshold remains 5 cm.
 
@@ -229,12 +243,12 @@ All mode 101 predictions use hand locking, including validation, RL rewards, sam
 CUDA_VISIBLE_DEVICES=0,1,2,3 python -m tokenar_hoi.token_ar.pipeline \
   --route 123 --dataset omomo --size 4b --mode 101 --workers 4 \
   --codecs runs/token_ar/omomo/vae12.1/best.pt \
-  --variant fine --cpu-sync --output runs/omomo_d4
+  --variant fine --cpu-sync --output runs/omomo_aligned
 
-D=runs/omomo_d4/stage3/fine
+D=runs/omomo_aligned/stage3/fine
 BEST=$(python -c "import json; print(json.load(open('$D/best.json'))['checkpoint'])")
 python -m tokenar_hoi.token_ar.benchmark --checkpoint "$D/$BEST" --modes 101 \
-  --split test --device cuda:0 --output runs/omomo_d4_test
+  --split test --device cuda:0 --output runs/omomo_aligned_test
 ```
 
 In `summary.json`, check `object_input` and `dynamic_object`, read both text conditions in `tasks.object_to_human` and inspect trigger and reach statistics in `hand_lock.counts`. The sample archive contains the final pose, joints and lock metadata. Contact tokens and offsets remain the model predictions.
@@ -246,7 +260,7 @@ Decoded contact distances are binarized with validation-calibrated thresholds of
 ```bash
 conda activate tokenar
 python -m tokenar_hoi.token_ar.sample \
-  --checkpoint runs/token_ar/behave/qwen35_4b_tasks3_d4/checkpoint-XXXXXXX \
+  --checkpoint runs/token_ar/behave/qwen35_4b_tasks3_aligned/checkpoint-XXXXXXX \
   --manifest data/processed/behave_correct_evaluator.jsonl \
   --reference data/parametric_assets/behave/sequences/Date01_Sub01_backpack_back_0.npz \
   --task text_to_hoi --frames 120 \
@@ -267,7 +281,7 @@ After an AR checkpoint is available, cache frozen rollouts and train the geometr
 ```bash
 conda activate tokenar
 python -m tokenar_hoi.token_ar.prepare_refinement \
-  --checkpoint runs/token_ar/behave/qwen35_4b_tasks3_d4/checkpoint-XXXXXXX \
+  --checkpoint runs/token_ar/behave/qwen35_4b_tasks3_aligned/checkpoint-XXXXXXX \
   --output runs/token_ar/behave/refinement_cache \
   --device cuda:0 --dtype bfloat16
 

@@ -117,7 +117,7 @@ def run(config, resume=None):
     if config.get("architecture") != ARCHITECTURE:
         raise ValueError("Use a token_ar training configuration")
     if config.get("object_input") != OBJECT_INPUT:
-        raise ValueError(f"Use a D4 Stage 1 preset with object_input: {OBJECT_INPUT}")
+        raise ValueError(f"Use an aligned Stage 1 preset with object_input: {OBJECT_INPUT}")
     modes = require_task_modes(config.get("allowed_modes", list(TASK_MODES)))
     dropout = float(config.get("text_dropout", 0.5))
     if not 0 <= dropout <= 1:

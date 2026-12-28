@@ -6,12 +6,12 @@ from torch import nn
 from torch.nn import functional as F
 
 from .. import MODES
-from .sequence import Vocabulary
+from .sequence import SequenceBuilder, Vocabulary
 from .object_condition import ObjectMotionEncoder
 
 
 class TokenHOI(nn.Module):
-    def __init__(self, backbone, vocab):
+    def __init__(self, backbone, vocab, *, stride=2):
         super().__init__()
         self.backbone, self.vocab = backbone, vocab
         hidden = backbone.config.hidden_size
@@ -23,7 +23,7 @@ class TokenHOI(nn.Module):
                                       nn.Linear(512, hidden))
         self.geometry_positions = nn.Parameter(torch.randn(vocab.geometry_tokens, hidden) * .02)
         self.gradient_checkpointing = False
-        self.object_encoder = ObjectMotionEncoder(hidden)
+        self.object_encoder = ObjectMotionEncoder(hidden, stride, vocab.codebook_size)
 
     def configure_training(self, scope="full", last_layers=4, gradient_checkpointing=True):
         if scope not in ("full", "last_layers", "frozen"):
@@ -43,6 +43,10 @@ class TokenHOI(nn.Module):
             self.backbone.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
     def embeddings(self, input_ids, object_bps=None, condition=None):
+        return self._inputs(input_ids, object_bps, condition)[0]
+
+    def _inputs(self, input_ids, object_bps, condition):
+        memory = None
         is_motion = input_ids >= self.vocab.text_size
         words = self.backbone.get_input_embeddings()(input_ids.masked_fill(is_motion, 0))
         ids = (input_ids - self.vocab.text_size).masked_fill(~is_motion, self.vocab.pad)
@@ -73,13 +77,42 @@ class TokenHOI(nn.Module):
                 invalid = (slots & ~prefix).any(1) | (observed != (counts > 0)) | (slots.sum(1) != counts)
                 if invalid.any():
                     raise ValueError("Expected one prefix slot per observed object frame in 101 only")
-                frames = self.object_encoder(features, lengths)
+                frames, memory = self.object_encoder(features, lengths)
                 if len(features) == 1 and len(input_ids) > 1:
                     frames = frames.repeat(len(input_ids), 1)
+                    memory = tuple(t.expand(len(input_ids), -1, *t.shape[2:]) for t in memory)
                 result[slots] = frames.to(result.dtype)
         elif condition is not None:
             raise ValueError("Continuous object frames require the full geometry prefix")
-        return result
+        return result, memory
+
+    def _aligned_logits(self, hidden, ids, memory, lengths):
+        """Teacher forcing and GRPO replay. At TARGET predict C0, at C0 predict H0, etc."""
+        v = self.vocab
+        head = self.object_encoder.aligned
+        logits = self.motion_head(hidden.to(self.motion_head.weight.dtype))
+        marker = ids == v.token(v.target)
+        if not (marker.sum(1) == 1).all():
+            raise ValueError("Expected one target marker per example")
+        starts = marker.long().argmax(1)
+        step = torch.arange(ids.shape[1], device=ids.device)[None] - starts[:, None]
+        bins = (lengths.expand(len(ids)) + head.stride - 1) // head.stride
+        # Padding, other tasks and the final EOS prediction use the ordinary head.
+        rows, pos = ((step >= 0) & (step < 2 * bins[:, None])).nonzero(as_tuple=True)
+        action = step[rows, pos]
+        human = action % 2 == 1
+        current = ids[rows, pos]
+        start = torch.where(human, v.token(v.offset("contact")), v.token(v.offset("human")))
+        local = current - start
+        if ((action > 0) & ((local < 0) | (local >= head.size))).any():
+            raise ValueError("Mode 101 requires contact then human in each time bin")
+        contact = torch.where(human, local, head.size)
+        selected = tuple(t[rows, action // 2] for t in memory)
+        bias = head(hidden[rows, pos], *selected, contact)
+        offsets = torch.where(human, v.offset("human"), v.offset("contact"))
+        cols = offsets[:, None] + torch.arange(head.size, device=ids.device)
+        logits[rows[:, None], pos[:, None], cols] += bias.to(logits.dtype)
+        return logits
 
     def forward(self, input_ids=None, attention_mask=None, object_bps=None, labels=None, *, generation=None,
                 condition=None):
@@ -89,17 +122,24 @@ class TokenHOI(nn.Module):
             return self.generate_codes(*generation)
         if input_ids is None or attention_mask is None:
             raise ValueError("AR forward needs input_ids and attention_mask")
-        output = self.backbone(inputs_embeds=self.embeddings(input_ids, object_bps, condition),
+        inputs, memory = self._inputs(input_ids, object_bps, condition)
+        output = self.backbone(inputs_embeds=inputs,
                                attention_mask=attention_mask, use_cache=False, return_dict=True)
         hidden = output.last_hidden_state
+        logits = None
+        if memory is not None:
+            logits = self._aligned_logits(hidden, input_ids, memory, condition[1])
         if labels is None:
-            return {"logits": self.motion_head(hidden.to(self.motion_head.weight.dtype))}
+            return {"logits": logits if logits is not None else self.motion_head(hidden.to(self.motion_head.weight.dtype))}
         valid = labels[:, 1:] != -100
         if not valid.any():
             raise ValueError("No generated-token labels")
         # Avoid allocating full language-vocabulary logits (150k+) for motion-only targets.
-        logits = self.motion_head(hidden[:, :-1][valid].to(self.motion_head.weight.dtype)).float()
-        loss_sum = F.cross_entropy(logits, labels[:, 1:][valid], reduction="sum")
+        if logits is None:
+            logits = self.motion_head(hidden[:, :-1][valid].to(self.motion_head.weight.dtype))
+        else:
+            logits = logits[:, :-1][valid]
+        loss_sum = F.cross_entropy(logits.float(), labels[:, 1:][valid], reduction="sum")
         return {"loss": loss_sum / valid.sum(), "loss_sum": loss_sum, "token_count": valid.sum()}
 
     @torch.no_grad()
@@ -121,13 +161,28 @@ class TokenHOI(nn.Module):
         generator = torch.Generator(device=device).manual_seed(seed)
         codes = {k: [] for k in ("human", "object", "contact")}
         past = None
-        for key in order:
-            embedding = self.embeddings(ids, object_bps, condition) if past is None else self.embeddings(ids)
+        embedding, memory = self._inputs(ids, object_bps, condition)
+        if memory is not None:
+            stride = self.object_encoder.aligned.stride
+            bins = (condition[1] + stride - 1) // stride
+            # An explicitly padded window may contain extra, entirely invalid bins.
+            if order != SequenceBuilder.order("101", len(order) // 2) or (bins != len(order) // 2).any():
+                raise ValueError("Expected one contact-human pair per observed object bin")
+        for step, key in enumerate(order):
+            if step:
+                embedding = self.embeddings(ids)
             result = self.backbone(inputs_embeds=embedding, attention_mask=attention,
                                    past_key_values=past, use_cache=True, return_dict=True)
-            logits = self.motion_head(result.last_hidden_state[:, -1].to(self.motion_head.weight.dtype)).float()
+            state = result.last_hidden_state[:, -1]
+            logits = self.motion_head(state.to(self.motion_head.weight.dtype))
             start = self.vocab.offset(key)
             logits = logits[:, start:start + self.vocab.codebook_size]
+            if memory is not None:
+                head = self.object_encoder.aligned
+                contact = codes["contact"][-1][:, 0] if key == "human" else ids.new_full((group,), head.size)
+                bias = head(state, *(t[:, step // 2] for t in memory), contact)
+                logits = logits + bias.to(logits.dtype)
+            logits = logits.float()
             if temperature == 0:
                 index = logits.argmax(-1, keepdim=True)
             else:
@@ -180,4 +235,4 @@ def build_model(config, codec_config, backbone_config=None, pretrained=True):
                        config.get("geometry_tokens", 8))
     if config.get("max_sequence_tokens", 1024) > backbone.config.max_position_embeddings:
         raise ValueError("Requested context exceeds backbone context")
-    return TokenHOI(backbone, vocab), tokenizer
+    return TokenHOI(backbone, vocab, stride=codec_config.stride), tokenizer

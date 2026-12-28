@@ -19,7 +19,7 @@ def read_metadata(path):
     if saved.get("architecture") != ARCHITECTURE:
         raise ValueError("Diffusion checkpoints are not interchangeable with token_ar")
     if saved.get("config", {}).get("object_input") != OBJECT_INPUT:
-        raise ValueError("Incompatible HOI checkpoint. D4 requires a new Stage 1 with per-frame object tokens.")
+        raise ValueError("Incompatible HOI checkpoint. Contact-first alignment requires a fresh Stage 1 checkpoint.")
     return saved
 
 

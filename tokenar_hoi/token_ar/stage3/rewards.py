@@ -130,7 +130,7 @@ def credit(streams, hand, consistency, phase, order, stride, variant, local_weig
     global_adv = normalize(scores)[:, None].expand(-1, len(order))
     if variant != "fine":
         return scores, global_adv
-    # Temporal VQ bins in H/O/C order. Include the final partial bin without padding its mean.
+    # Follow the sampler's modality order (C,H for 101), including the final partial bin.
     bins = F.avg_pool1d(rewards.transpose(1, 2), stride, stride, ceil_mode=True, count_include_pad=False)
     local = F.avg_pool1d(bins, 3, 1, padding=1, count_include_pad=False).transpose(1, 2).flatten(1)
     if order != keys * math.ceil(hand.shape[1] / stride):

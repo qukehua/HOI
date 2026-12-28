@@ -81,6 +81,9 @@ class SequenceBuilder:
 
     @staticmethod
     def order(mode, token_count):
+        if mode == "101":
+            # The current grasp is available before the corresponding body token.
+            return ["contact", "human"] * token_count
         return [key for _ in range(token_count) for key, bit in zip(MODALITIES, mode) if bit == "1"]
 
     def example(self, codes, mode, text, frames, fps, gender, dataset, training=True, token_count=None):

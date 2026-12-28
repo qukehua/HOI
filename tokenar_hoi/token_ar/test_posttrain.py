@@ -70,17 +70,17 @@ class TestPostTraining(unittest.TestCase):
         torch.manual_seed(42)
         self.model = TokenHOI(TinyBackbone(), Vocabulary(8, 7, 1))
 
-    def test_d4_rejects_legacy_and_residual_checkpoints(self):
+    def test_aligned_rejects_legacy_and_d4_checkpoints(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "COMPLETE").touch()
-            for cfg in ({}, {"dynamic_object": True}, {"object_input": OBJECT_INPUT}):
+            for cfg in ({}, {"dynamic_object": True}, {"object_input": "d4_frame_tokens_v1"}, {"object_input": OBJECT_INPUT}):
                 data = {"architecture": ARCHITECTURE, "config": cfg}
                 (root / "metadata.json").write_text(json.dumps(data), encoding="utf-8")
-                if "object_input" in cfg:
+                if cfg.get("object_input") == OBJECT_INPUT:
                     self.assertEqual(read_metadata(root), data)
                 else:
-                    with self.assertRaisesRegex(ValueError, "D4"):
+                    with self.assertRaisesRegex(ValueError, "Contact-first"):
                         read_metadata(root)
 
     def test_dynamic_geometry_only_for_observed_frames(self):
@@ -125,6 +125,69 @@ class TestPostTraining(unittest.TestCase):
             self.assertEqual(len(example["input_ids"]), len(prefix) + len(order) + 1)
             self.assertLessEqual(len(example["input_ids"]), 512)
 
+    def test_contact_first_only_in_101(self):
+        self.assertEqual(SequenceBuilder.order("101", 3), ["contact", "human"] * 3)
+        self.assertEqual(SequenceBuilder.order("111", 2), ["human", "object", "contact"] * 2)
+        self.assertEqual(SequenceBuilder.order("011", 2), ["object", "contact"] * 2)
+
+    def test_local_attention_and_same_bin_contact_at_fixed_global_state(self):
+        # Hold Qwen fixed so a global attention path cannot hide an indexing bug.
+        v = self.model.vocab
+        c, h = v.offset("contact"), v.offset("human")
+        ids = v.token(torch.tensor([[v.target, c, h, c+1, h+1, v.end]]))
+        state = torch.randn(1, 6, 8)
+        lengths = torch.tensor([3])
+        features = torch.randn(1, 4, 3084)
+        def predict(x, tokens):
+            _, memory = self.model.object_encoder(x, lengths)
+            return self.model._aligned_logits(state, tokens, memory, lengths)
+
+        baseline = predict(features, ids)
+        for frame in range(3):
+            altered = features.clone()
+            altered[0, frame, 12:] += torch.randn(3072)
+            changes = (predict(altered, ids) != baseline).any(-1)[0]
+            self.assertEqual(changes.tolist(), [frame < 2]*2 + [frame == 2]*2 + [False]*2)
+        # A different C1 can change H1 only, never its own prediction or earlier steps.
+        altered = ids.clone()
+        altered[0, 3] += 1
+        changes = (predict(features, altered) != baseline)[0]
+        self.assertEqual(changes.any(-1).tolist(), [False, False, False, True, False, False])
+        self.assertTrue(changes[3, h:h+v.codebook_size].any())
+        self.assertFalse(changes[3, c:].any())
+        altered[0, 3] = v.token(h)
+        with self.assertRaisesRegex(ValueError, "contact then human"):
+            predict(features, altered)
+
+        x = features[:, :3].clone().requires_grad_()
+        last = predict(x, ids)
+        torch.testing.assert_close(last, baseline)
+        last[0, 3, h].backward()
+        self.assertEqual(x.grad[:, :2].count_nonzero(), 0)
+        self.assertGreater(x.grad[:, 2, 12:].abs().sum(), 0)
+
+    def test_contact_causality_and_padded_generation(self):
+        v = self.model.vocab
+        builder = SequenceBuilder(SimpleNamespace(encode=lambda *a, **k: [0]), v, stride=2)
+        prefix = builder.prefix({"object": [0]}, "101", "", 1, 30, "male", "omomo")
+        c = v.token(v.offset("contact"))
+        ids = torch.tensor([prefix + [c], prefix + [c+1]])
+        bps = torch.randn(1, 1024, 3)
+        frames = torch.randn(1, 1, 3084)
+        padded = torch.cat([frames, torch.full((1, 5, 3084), float("nan"))], 1)
+        cond = (padded, torch.tensor([1]))
+        scores = self.model(input_ids=ids, attention_mask=torch.ones_like(ids),
+                            object_bps=bps.expand(2, -1, -1), condition=cond)["logits"]
+        torch.testing.assert_close(scores[0, :-1], scores[1, :-1])
+        h = v.offset("human")
+        self.assertFalse(torch.equal(scores[0, -1, h:h+7], scores[1, -1, h:h+7]))
+        order = builder.order("101", 1)
+        first = self.model.generate_codes(prefix, order, bps, temperature=0, condition=cond)
+        second = self.model.generate_codes(prefix, order, bps, temperature=0, condition=(frames, cond[1]))
+        self.assertEqual(first, second)
+        with self.assertRaisesRegex(ValueError, "contact-human pair"):
+            self.model.generate_codes(prefix, order[::-1], bps, condition=cond)
+
     def test_direct_frame_embeddings_gradients_mask_and_replay(self):
         v = self.model.vocab
         builder = SequenceBuilder(SimpleNamespace(encode=lambda *a, **k: [0]), v, stride=2)
@@ -144,7 +207,7 @@ class TestPostTraining(unittest.TestCase):
             self.model.embeddings(ids, bps, (cond[0], torch.tensor([2, 0, 0])))
         first = self.model.embeddings(ids, bps, cond).detach()
         encoder = self.model.object_encoder
-        torch.testing.assert_close(first[ids == frame], encoder(*cond))
+        torch.testing.assert_close(first[ids == frame], encoder(*cond)[0])
         discrete = self.model.motion_embeddings.weight[v.offset("object")]
         torch.testing.assert_close(first[ids == code], discrete.expand_as(first[ids == code]))
         cond[0][:, 3] = float("nan")
@@ -152,11 +215,14 @@ class TestPostTraining(unittest.TestCase):
         changed = self.model.embeddings(ids, bps, (cond[0]*2, cond[1]))
         self.assertTrue(torch.equal((first != changed).any(-1), ids == frame))
         self.model(**batch, object_bps=bps, condition=cond)["loss"].backward()
-        for layer in (encoder.surface[0], encoder.pose[0], encoder.out, self.model.backbone.q_proj):
+        for layer in (encoder.surface[0], encoder.pose[0], encoder.out, self.model.backbone.q_proj,
+                      encoder.aligned.contact, encoder.aligned.query, encoder.aligned.kv[-1],
+                      encoder.aligned.scores[-1]):
             self.assertGreater(layer.weight.grad.abs().sum(), 0)
         sft = attach(self.model, 2, 4, ["q_proj"], train_encoder=True)
         self.assertIs(sft["object_encoder"], encoder)
         self.assertIn("object_encoder.out.weight", parameters_by_name(sft))
+        self.assertIn("object_encoder.aligned.contact.weight", parameters_by_name(sft))
         rl = attach(self.model, 2, 4, ["q_proj"])
         self.assertFalse(any(p.requires_grad for p in encoder.parameters()))
         with reference_policy(rl):
@@ -170,6 +236,8 @@ class TestPostTraining(unittest.TestCase):
         full = torch.cat([prefix.expand(3, -1), v.token(actions + offsets)], 1)
         replay = log_distribution(self.model, full, bps[:1].expand(3,-1,-1), offsets, v.codebook_size, .85, single)
         torch.testing.assert_close(sampled, replay.gather(-1, actions[..., None]).squeeze(-1))
+        replay[..., 0].sum().backward()
+        self.assertGreater(rl["q_proj"].up.weight.grad.abs().sum(), 0)
 
     def test_stacked_adapters_and_frozen_reference(self):
         x = torch.randn(3, 8)
@@ -196,7 +264,7 @@ class TestPostTraining(unittest.TestCase):
         vocab = self.model.vocab
         prefix = [0, vocab.token(vocab.geometry), vocab.token(vocab.target)]
         bps = torch.randn(1, 1024, 3)
-        for mode in ("101", "111", "011"):
+        for mode in ("111", "011"):
             order = SequenceBuilder.order(mode, 3)
             codes, old = self.model.generate_group(prefix, order, bps, 42, .85, 0, 3)
             actions = torch.stack([codes[k] for k in dict.fromkeys(order)], -1).flatten(1)
@@ -236,8 +304,8 @@ class TestPostTraining(unittest.TestCase):
         torch.testing.assert_close(a, b)
         self.assertEqual(local.shape, (3, 8))
         self.assertTrue(torch.equal(seq[:, :1].expand_as(seq), seq))
-        self.assertGreater(local[0, 0], local[0, 1])
-        self.assertGreater(local[1, -1], local[1, 1])
+        self.assertGreater(local[0, 1], local[0, 0])
+        self.assertGreater(local[1, -2], local[1, -1])
         torch.testing.assert_close(credit(*args, "fine", 0)[1], seq)
         zeros = x[:, :1]
         _, adv = credit({"object": zeros, "contact": zeros}, zeros, zeros, zeros,

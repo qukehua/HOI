@@ -1,0 +1,156 @@
+% Requires amsmath, amssymb, booktabs, and url. Bibliography: method.bib.
+\section{Method}
+\label{sec:tokenar}
+
+A person can reach for a handle, grasp it, and let go while the object remains stationary. Even when the object moves, its trajectory alone leaves open which hand supports it and where. We therefore model contact as a sequence in its own right. Following the multi-task formulation of Uni-HOI~\cite{zhang2026unihoi}, we use one causal model for text-to-interaction, object-to-human, and human-to-object generation. Our model, \textbf{Token-AR}, predicts contact alongside the missing motions in all three tasks.
+
+Two design choices connect contact to motion. Within each time step, we predict contact last, so it can depend on both motions and inform the next step. When the object trajectory is given, we also expose its posed geometry at the original frame rate. Finally, we use the decoded interaction to score when and how the hands engage the object, and assign these scores to the corresponding time steps and modalities during post-training.
+
+\subsection{Interaction representation}
+\label{sec:hoi-rep}
+
+\paragraph{Motion and coordinates.}
+Let $\mathcal V$ be the vertices of a rigid object in its local frame. A clip of $T$ frames comprises human motion $H$, object motion $O$, and contact $C$, with an optional caption $x$. We represent the person using SMPL-H or SMPL-X~\cite{romero2017embodied,pavlakos2019expressive}. Each frame contains body shape, root translation, and 52 rotations covering the root, body, and hands. We use the 6D rotation representation~\cite{zhou2019continuity} for both human joints and object poses. We write $O_t=(R_t,p_t)$ for the rigid transform that maps a local vertex $v$ to $R_tv+p_t$.
+
+We remove the initial horizontal root translation and yaw from both trajectories using the same rigid transform. This preserves their relative pose. For human-to-object generation, the observed human defines this frame. For object-to-human generation, our protocol uses the \emph{reference} human's initial horizontal position and yaw to align the observed object and restore the prediction. Text-to-interaction generates directly in the canonical frame.
+
+\paragraph{Contact in object coordinates.}
+A binary label indicates whether a body point is near the object, but discards where on the object this occurs. For each of 690 fixed body vertices $u_{ti}$, we compute its local position $a_{ti}=R_t^\top(u_{ti}-p_t)$, its nearest object vertex $q_{ti}$, and the distance $d_{ti}=\|a_{ti}-q_{ti}\|_2$. We store
+\begin{equation}
+ C_{ti}=\big(\mathbf{1}[d_{ti}\leq\tau]\,q_{ti},\,
+                 \min(d_{ti},\tau)\big),\qquad \tau=5\,\mathrm{cm}.
+ \label{eq:hoi-contact}
+\end{equation}
+Each frame thus contains $690\times4$ values. A grasp that travels with the object retains a stable local contact location, whereas sliding across its surface changes that location. Truncation removes the need to encode distant correspondences.
+
+\subsection{Tokenizing motion and contact}
+\label{sec:hoi-vq}
+
+We learn three independent VQ-VAEs~\cite{oord2017vqvae} with residual temporal convolutions. Their common stride $s=2$ gives $N=\lceil T/s\rceil$ aligned steps. For stream $m\in\{H,O,C\}$, the encoder maps standardized inputs to latents $z^m_{1:N}$. At step $j$, we select one entry from its own codebook and reconstruct the sequence as
+\begin{equation}
+ k_j^m=\arg\min_{k}\|z_j^m-e_k^m\|_2^2,\qquad
+ \widehat X^m=D_m\big((e_{k_j^m}^m)_{j=1}^N\big).
+ \label{eq:hoi-vq}
+\end{equation}
+Each codebook has 512 entries. We update entries by exponential moving averages, use a straight-through estimator and a commitment loss, and freeze all tokenizers before training the generator.
+
+The human reconstruction loss combines smooth $\ell_1$ error on normalized rotations and translation with errors in pelvis-relative joints and global pelvis position. The object loss sums translation error and rotation angle error. For contact, we minimize standardized squared error with weight $1$ for $d_{ti}<\tau$ and $0.05$ elsewhere, so that distant vertices do not dominate. On BEHAVE and GRAB we also penalize temporal differences in reconstruction. On OMOMO we omit velocity losses and add a hand position loss, doubling each hand's weight on frames where its reference middle-finger base lies within $\tau$ of the object.
+
+\subsection{Unified autoregressive generation}
+\label{sec:hoi-ar}
+
+\paragraph{A common prediction order.}
+We initialize the causal backbone from Qwen3.5-4B-Base~\cite{qwen35base} and assign disjoint token ranges to the three codebooks. A task marker specifies the observed streams and an ordered list $\mathcal M$ of streams to generate (Table~\ref{tab:hoi-tasks}). The prefix $P$ contains static shape embeddings, clip metadata (dataset, length, frame rate, and gender), available text, the task marker, and observed motion. Each missing stream receives a placeholder.
+
+\begin{table}[t]
+\centering
+\caption{The same generator completes three tasks. All receive object shape and clip metadata. The last column gives the output order at each step. The dagger denotes initial human alignment as described in Sec.~\ref{sec:hoi-rep}.}
+\label{tab:hoi-tasks}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lll@{}}
+\toprule
+Task & Observations & Output at $j$ \\
+\midrule
+Text-to-interaction & $x$ & $k_j^H,k_j^O,k_j^C$ \\
+Object-to-human & $O^\dagger$ with optional $x$ & $k_j^H,k_j^C$ \\
+Human-to-object & $H$ & $k_j^O,k_j^C$ \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+Let $y_j=(k_j^m)_{m\in\mathcal M}$ and let $y_{j,<m}$ denote the codes preceding $m$ within step $j$. We factorize the probability of the target codes as
+\begin{equation}
+ p_\theta(y\mid P)=
+ \prod_{j=1}^{N}\prod_{m\in\mathcal M}
+ p_\theta(k_j^m\mid P,y_{<j},y_{j,<m}).
+ \label{eq:hoi-factor}
+\end{equation}
+For example, in text-to-interaction generation, the object code can depend on the current human code. The contact code then sees both. At the next step, both motion predictions have access to the previous contact code. This gives contact a direct role in the generation history even when only motion is evaluated.
+
+\paragraph{Static shape and frame-level geometry.}
+We encode static shape with a basis point set~\cite{prokudin2019bps}. For each of 1,024 fixed points $b_l$ in a unit ball, we compute the displacement to its nearest vertex in $\mathcal V$. We split the ordered displacements into eight groups and project each group with a shared MLP and a learned position embedding.
+
+When $O$ is observed, a single discrete code summarizes two frames even if the object turns between them. To retain the geometry of each frame, we translate the basis to the moving centroid $c_t$ while keeping its axes aligned with the canonical scene. Given the posed vertices $\mathcal V_t=R_t\mathcal V+p_t$, we compute
+\begin{equation}
+ \delta_{tl}=\operatorname{NN}_{\mathcal V_t}(c_t+b_l)-(c_t+b_l),
+ \label{eq:hoi-dynamic}
+\end{equation}
+where $\operatorname{NN}$ returns a vertex. Fixing the basis orientation lets the displacement field change as the object rotates. Separate projections encode $(p_t,\operatorname{6D}(R_t),c_t)$ and the stacked displacements. We concatenate their outputs and apply a stride-one temporal convolution of width three, layer normalization, and a linear projection to obtain $f_t$.
+
+We place each frame embedding directly after its associated object code in the prefix,
+\begin{equation}
+ \big[k_1^O,f_1,f_2,\ k_2^O,f_3,f_4,\ \ldots\big].
+ \label{eq:hoi-prefix}
+\end{equation}
+Thus a 120-frame observation occupies 60 discrete and 120 continuous positions. Only valid frames are included. These additional positions are input-only and leave the number of prediction steps unchanged.
+
+\paragraph{Multi-task learning.}
+We sample uniformly among tasks supported by each clip. Text-to-interaction requires a caption, human-to-object omits it, and object-to-human drops an available caption with probability $0.5$. Let $y^+$ concatenate the ordered codes and an end marker. With teacher forcing we minimize
+\begin{equation}
+ \mathcal L_{\mathrm{AR}}=-\frac{1}{|y^+|}
+ \sum_i\log p_\theta(y_i^+\mid P,y^+_{<i}).
+ \label{eq:hoi-ar}
+\end{equation}
+A dedicated output head scores the interaction vocabulary. Prefix positions are excluded from the loss. We jointly train the backbone, interaction embeddings, output head, and geometry encoders, with a separate model for each dataset.
+
+\subsection{Phase-aware post-training}
+\label{sec:hoi-rl}
+
+A hand that stays close to an object throughout a clip may score well during a grasp and poorly after release. A single score for the entire clip gives both intervals the same learning signal. We address this by evaluating the decoded motions separately for each hand and assigning credit at the temporal resolution of the generated codes.
+
+\paragraph{Task adaptation.}
+In the full training schedule, we first specialize the joint model to one task. For supervised fine-tuning, we optimize Eq.~\eqref{eq:hoi-ar} with low-rank adapters~\cite{hu2022lora}. We also update the frame encoder for object-to-human generation. For policy optimization, we freeze the resulting model as $\pi_{\mathrm{ref}}$ and train a fresh adapter. We draw $G=4$ completions per prefix from the rollout policy $\pi_{\mathrm{old}}$ and decode each into a complete interaction, retaining the observed motion.
+
+\paragraph{Scoring hand motion by phase.}
+For each hand, we threshold the reference distance from the middle-finger base to the closest object vertex at $5\,\mathrm{cm}$. The first transition into contact marks touch, and subsequent contact frames mark hold. We label non-contact frames within $0.25$ seconds before onset or after separation as approach or release, respectively. The remaining frames are free. An ongoing grasp at the start of a clip begins in hold. These labels are used only to score training samples.
+
+Let $d$ and $\hat d$ be reference and generated hand distances in meters, and $v$ and $\hat v$ the corresponding velocities in object coordinates. We define a soft contact probability $b=\sigma((0.05-\hat d)/0.012)$ and set $a=b$ for reference contact and $a=1-b$ otherwise. Distance and velocity scores are $g=\exp(-|\hat d-d|/0.12)$ and $w=\exp(-\|\hat v-v\|_2/0.4)$, with $w=g$ on the first frame. We combine these scores according to the phase.
+\begin{equation}
+ r_{\mathrm{phase}}=
+ \begin{cases}
+ a & \text{free},\\
+ g & \text{approach},\\
+ (a+g)/2 & \text{touch},\\
+ (a+w)/2 & \text{hold},\\
+ (a+g+w)/3 & \text{release}.
+ \end{cases}
+ \label{eq:hoi-phase}
+\end{equation}
+Matching relative velocity during hold accommodates sliding in the reference motion. We weight each phase by its inverse square-root frequency across both hands in the clip, capped at five and normalized to unit mean. Averaging the weighted scores over hands gives $r_t^{\mathrm{ph}}$. The mean of $(a+g)/2$ over hands gives a phase-independent score $r_t^{\mathrm{hand}}$.
+
+\paragraph{Motion and contact agreement.}
+For each generated stream $m$, we compute a frame score $s_t^m$. The human score averages $\exp(-e_{\mathrm{pose}}/0.25)$ and $\exp(-e_{\mathrm{hand}}/0.4)$, using mean pelvis-relative joint error and global hand error in meters. The object score is $\exp(-e_{\mathrm{obj}}/0.4)$, where $e_{\mathrm{obj}}$ is the root mean squared error over vertex coordinates. For contact we compare decoded distances $\hat d_{ti}^C$ to the truncated reference distances using $1-|\hat d_{ti}^C-\min(d_{ti},\tau)|/\tau$. We average separately over reference contact and non-contact vertices, then equally over nonempty sets. Replacing the target distances with equally truncated distances from the completed geometry, while keeping the same groups, yields $r_t^{\mathrm{con}}$. This second comparison penalizes a predicted grasp when the generated hand is still far from the object. The combined reward is
+\begin{equation}
+ r_t^m=\tfrac14\big(s_t^m+r_t^{\mathrm{hand}}+
+                   r_t^{\mathrm{con}}+r_t^{\mathrm{ph}}\big).
+ \label{eq:hoi-reward}
+\end{equation}
+
+\paragraph{Assigning credit to individual codes.}
+For completion $n$, let $R_{n}$ be the mean reward over valid frames and generated streams. We average $r_t^m$ within each stride interval and smooth the result over that interval and its immediate neighbors, excluding padding. This gives a local score $L_{njm}$ aligned with code $k_j^m$. With $\mathcal Z$ denoting standardization across completions of the same prefix, our advantage is
+\begin{equation}
+ A_{njm}=0.4\,\mathcal Z(R)_{n}
+          +0.6\,\mathcal Z(L_{\cdot jm})_{n}.
+ \label{eq:hoi-credit}
+\end{equation}
+The local term compares candidates at the same time and for the same modality. A completion can therefore receive positive credit for reaching the object and negative credit for releasing it late.
+
+We use group relative policy optimization~\cite{shao2024deepseekmath}. Let $i$ index a generated code, $h_i=(P,y_{<i})$, and $\rho_i=\pi_\theta(y_i\mid h_i)/\pi_{\mathrm{old}}(y_i\mid h_i)$. We maximize
+\begin{equation}
+\begin{aligned}
+ \mathcal J=\mathbb E_{n,i}\big[&
+ \min(\rho_i A_i,\operatorname{clip}(\rho_i,0.8,1.2)A_i)\\
+ &-0.05\,D_{\mathrm{KL}}\big(\pi_\theta(\cdot\mid h_i)
+ \,\|\,\pi_{\mathrm{ref}}(\cdot\mid h_i)\big)\big].
+\end{aligned}
+ \label{eq:hoi-grpo}
+\end{equation}
+Here $A_i$ denotes the advantage for sample $n$ under the order in Eq.~\eqref{eq:hoi-factor}. We compute the categorical KL over the full codebook of the scheduled modality and perform two updates per group.
+
+\subsection{Inference}
+\label{sec:hoi-infer}
+
+The requested duration fixes the output schedule. At each position we restrict decoding to the scheduled codebook, then reconstruct only the missing streams. We project decoded rotations onto $\mathrm{SO}(3)$ and average generated shape parameters over time.
+
+For object-to-human generation, we additionally stabilize each hand in the original scene. When a predicted hand first comes within $3\,\mathrm{cm}$ of an observed object vertex, we record the hand position in object coordinates. We transform that position back to the scene at each subsequent frame and use two-link inverse kinematics to adjust the shoulder and elbow within arm reach. This step uses predicted joints and observed geometry, leaving the decoded contact stream unchanged. We apply it before both rollout scoring and evaluation. Since the constraint persists until the end of the clip, it can extend a grasp beyond the intended release.

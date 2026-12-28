@@ -1,0 +1,78 @@
+% Requires \usepackage{booktabs}. Insert with \input{experiment_tables}.
+% Copy a method row to add a baseline. Each empty cell is for one value.
+
+% 111: text_to_hoi
+\begin{table*}[t]
+\centering
+\caption{Text-to-interaction generation. R-Precision measures retrieval at ranks 1, 2, and 3. Diversity should be close to the ground-truth value (GT).}
+\label{tab:hoi-text-to-interaction}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llcccccc@{}}
+\toprule
+ & & & \multicolumn{3}{c}{R-Precision $\uparrow$} & \multicolumn{2}{c}{Diversity} \\
+Dataset & Method & FID $\downarrow$ & Top-1 & Top-2 & Top-3 & Generated & GT \\
+\midrule
+BEHAVE & Uni-HOI           & & & & & & \\
+       & \textbf{Token-AR} & & & & & & \\
+\addlinespace
+OMOMO  & Uni-HOI           & & & & & & \\
+       & \textbf{Token-AR} & & & & & & \\
+\addlinespace
+GRAB   & Uni-HOI           & & & & & & \\
+       & \textbf{Token-AR} & & & & & & \\
+\bottomrule
+\end{tabular*}
+\end{table*}
+
+% 101: object_to_human. No = without_text, Yes = with_text.
+% Use c_percent and c_percent_real as fractions without multiplying by 100.
+\begin{table*}[t]
+\centering
+\caption{Object-to-human generation with and without a caption. Joint errors are in centimeters. Contact precision, recall, accuracy, and the fractions of frames with predicted and ground-truth contact are reported on a scale of 0 to 1.}
+\label{tab:hoi-object-to-human}
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llcccccccc@{}}
+\toprule
+ & & & \multicolumn{2}{c}{Joint error (cm) $\downarrow$} & \multicolumn{3}{c}{Contact $\uparrow$} & \multicolumn{2}{c}{Contact rate} \\
+Dataset & Method & Text & HandJPE & MPJPE & $C_{\mathrm{prec}}$ & $C_{\mathrm{rec}}$ & $C_{\mathrm{acc}}$ & Pred. & GT \\
+\midrule
+BEHAVE & Uni-HOI           & No  & & & & & & & \\
+       & \textbf{Token-AR} & No  & & & & & & & \\
+       & Uni-HOI           & Yes & & & & & & & \\
+       & \textbf{Token-AR} & Yes & & & & & & & \\
+\addlinespace
+OMOMO  & OMOMO             & No  & & & & & & & \\
+       & Uni-HOI           & No  & & & & & & & \\
+       & \textbf{Token-AR} & No  & & & & & & & \\
+       & Uni-HOI           & Yes & & & & & & & \\
+       & \textbf{Token-AR} & Yes & & & & & & & \\
+\addlinespace
+GRAB   & Uni-HOI           & No  & & & & & & & \\
+       & \textbf{Token-AR} & No  & & & & & & & \\
+       & Uni-HOI           & Yes & & & & & & & \\
+       & \textbf{Token-AR} & Yes & & & & & & & \\
+\bottomrule
+\end{tabular*}
+\end{table*}
+
+% 011: human_to_object
+\begin{table*}[t]
+\centering
+\caption{Human-to-object generation without text. $E_{\mathrm{c}}$ measures object center error and $E_{\mathrm{v2v}}$ measures mean vertex-to-vertex error. Both are in meters.}
+\label{tab:hoi-human-to-object}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lcccccc@{}}
+\toprule
+ & \multicolumn{2}{c}{BEHAVE} & \multicolumn{2}{c}{OMOMO} & \multicolumn{2}{c}{GRAB} \\
+Method & $E_{\mathrm{c}}\downarrow$ & $E_{\mathrm{v2v}}\downarrow$
+       & $E_{\mathrm{c}}\downarrow$ & $E_{\mathrm{v2v}}\downarrow$
+       & $E_{\mathrm{c}}\downarrow$ & $E_{\mathrm{v2v}}\downarrow$ \\
+\midrule
+Uni-HOI           & & & & & & \\
+\textbf{Token-AR} & & & & & & \\
+\bottomrule
+\end{tabular*}
+\end{table*}
